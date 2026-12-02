@@ -220,6 +220,8 @@ permissions:
 
 bench_env = """    # Diagnostics only; read by the bench-probe step.
     LUXOR_BENCH_RUNNER: {runner}
+    # The Luxor runner exports VIRTUAL_ENV=/opt/venv without that venv existing; GitHub runners set none.
+    VIRTUAL_ENV: ''
 """.format(runner=runner)
 
 probe = """            - name: Bench probe (runner shape)
