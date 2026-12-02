@@ -184,7 +184,7 @@ def product_matrix() -> list[dict]:
     return rows[:1] if SMOKE else rows
 
 
-DEPOT_ONLY = {"Mint setup-action GitHub token"}
+DEPOT_ONLY = {"Mint setup-action GitHub token", "Log in to Docker Hub"}
 
 env_block = pin("".join(section("env:", True)))
 env_block = re.sub(r"\n    IS_MASTER: [^\n]*", "\n    IS_MASTER: 'true'", env_block)
