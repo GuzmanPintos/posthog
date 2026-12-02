@@ -1,0 +1,1637 @@
+# Luxor CI benchmark of PostHog's backend test matrices.
+# Generated from .depot/workflows/ci-backend.yml at 17c2bfbab by gen_bench.py: the
+# prime-schema-cache, django and turbo-tests jobs are PostHog's own, with upstream job outputs
+# pinned to the scheduled full run and the dynamic matrices replaced by that run's shard plan.
+name: Backend CI bench (Luxor)
+
+on:
+    push:
+        branches: [luxor-bench]
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+env:
+    # Schema cache epoch. Bump to abandon every shared schema cache entry at once
+    # (key is posthog-schema-mig-<epoch>-<hash>). Single-sourced so the PR-base
+    # and HEAD (push) key computations below can't drift.
+    # ci-e2e-playwright.yml, ci-dagster.yml, ci-mcp.yml and ci-rust-flags-integration.yml restore by the same key; keep their copies in sync when bumping.
+    SCHEMA_CACHE_EPOCH: v2
+    # A Depot step timeout leaves the step's processes running. A stalled uv sync then
+    # keeps the env lock, and the step's retry blocks on it. Ending uv before the step
+    # timeout frees the lock. Keep this under the 5-minute timeout-minutes of every step that uses it.
+    PY_DEPS_SYNC_TIMEOUT: 270s
+    TEST_RUN_TIMEOUT: 1020s
+    SECRET_KEY: '6b01eee4f945ca25045b5aab440b953461faf08693a9abbf1166dc7c6b9772da' # unsafe - for testing only
+    COMPOSE_PROJECT_NAME: posthog
+    TEMPORAL_VERSION_CHECK_DISABLED: 1
+    WAIT_FOR_DOCKER_REGISTRY_MIRROR: ${{ vars.DEPOT_PULL_THROUGH_REGISTRY }} mirror.gcr.io
+    DATABASE_URL: 'postgres://posthog:posthog@localhost:5432/posthog'
+    REDIS_URL: 'redis://localhost'
+    CLICKHOUSE_HOST: 'localhost'
+    CLICKHOUSE_SECURE: 'False'
+    CLICKHOUSE_VERIFY: 'False'
+    # Restricted `autoresearch` user defined in docker/clickhouse/users-dev.xml,
+    # pointed at the CI test DB (posthog_test, not `default` as in regular dev).
+    CLICKHOUSE_TEST_CLUSTER_HOST: 'localhost'
+    CLICKHOUSE_TEST_CLUSTER_DATABASE: 'posthog_test'
+    CLICKHOUSE_TEST_CLUSTER_USER: 'autoresearch'
+    CLICKHOUSE_TEST_CLUSTER_PASSWORD: 'autoresearchpass'
+    CLICKHOUSE_TEST_CLUSTER_SECURE: 'False'
+    CLICKHOUSE_TEST_CLUSTER_VERIFY: 'False'
+    TEST: 1
+    # The root conftest ends a green pytest session with os._exit once every report is written.
+    # That also hides a crash during interpreter teardown, so the hourly schedule exits normally.
+    POSTHOG_PYTEST_HARD_EXIT: ${{ github.event_name == 'schedule' && '0' || '1' }}
+    # Scheduled runs test master even when Depot does not populate github.ref. `depot ci run`
+    # (event `api`) has the master ref but runs an unreviewed local patch, so it is not master.
+    IS_MASTER: 'true'
+    # The off-hour scheduled runs drop the persons-on-events legacy-mode leg, Temporal, compat,
+    # the events_json rows and the product matrix. An exact match keeps every other trigger full.
+    CORE_ONLY_RUN: ${{ github.event_name == 'schedule' && github.event.schedule == '23 1,2,4,5,7,8,10,11,13,14,16,17,19,20,22,23 * * *' }}
+    # Depot CI runners expose OTEL_SERVICE_NAME=ci-worker ambient; GitHub Actions test steps do not.
+    # Left set, it leaks into settings.OTEL_SERVICE_NAME (personhog metric client_name label) and
+    # diverges from test assertions. Blank it to match the GHA environment. Depot also injects
+    # GITHUB_TOKEN, which test scripts unset because workflow-level replacement is unreliable.
+    # Authenticated steps set an explicit step-level token.
+    OTEL_SERVICE_NAME: ''
+    CLICKHOUSE_SERVER_IMAGE_VERSION: ${{ github.event.inputs.clickhouseServerVersion || '' }}
+    CLICKHOUSE_COMPAT_PYTEST_TARGETS: 'posthog/clickhouse ee/clickhouse'
+    OBJECT_STORAGE_ENABLED: 'True'
+    OBJECT_STORAGE_ENDPOINT: 'http://localhost:19000'
+    OBJECT_STORAGE_ACCESS_KEY_ID: 'object_storage_root_user'
+    OBJECT_STORAGE_SECRET_ACCESS_KEY: 'object_storage_root_password'
+    UV_HTTP_TIMEOUT: 120
+    # A 4 GiB thread stack cache avoids the uv exit segfault (code 139) on glibc before 2.43.
+    # Remove when uv ships the fix: https://github.com/astral-sh/uv/issues/21428
+    GLIBC_TUNABLES: glibc.pthread.stack_cache_size=0x100000000
+    # tests would intermittently fail in GH actions
+    # with exit code 134 _after passing_ all tests
+    # this appears to fix it
+    # absolute wild tbh https://stackoverflow.com/a/75503402
+    DISPLAY: ':99.0'
+    # this is a fake key so this workflow can run for external contributors as they do not have access to secrets (that we don't need here)
+    OIDC_RSA_PRIVATE_KEY: ${{ vars.OIDC_RSA_FAKE_PRIVATE_KEY }}
+    RUNS_ON_INTERNAL_PR: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false }}
+    SANDBOX_JWT_PRIVATE_KEY: ${{ vars.OIDC_RSA_FAKE_PRIVATE_KEY }}
+    # Diagnostics only; read by the bench-probe step.
+    LUXOR_BENCH_RUNNER: luxor-ubuntu-medium-4c-8g
+
+jobs:
+    prime-schema-cache:
+        if: ${{ !cancelled() }}
+        name: Prime schema cache
+        runs-on: luxor-ubuntu-medium-4c-8g
+        timeout-minutes: 25
+        continue-on-error: true
+        steps:
+            - name: Look up schema cache
+              id: schema-cache
+              timeout-minutes: 4
+              continue-on-error: true
+              uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+              with:
+                  path: schema.sql.gz
+                  key: ${{ 'posthog-schema-mig-luxorbench' || 'posthog-schema-master-luxorbench' || format('posthog-schema-run-{0}', github.run_id) }}
+                  # An older migration set also skips the build, because product shards wait for
+                  # this job and pytest migrates an older dump forward in seconds.
+                  restore-keys: |
+                      ${{ 'posthog-schema-master-luxorbench' }}
+                      ${{ '' }}
+                  lookup-only: true
+            - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+              if: steps.schema-cache.outputs.cache-matched-key == ''
+              with:
+                  # Shared dumps represent the PR base. Run-scoped dumps include
+                  # the PR merge commit because their routing inputs may differ.
+                  ref: ${{ 'posthog-schema-master-luxorbench' != '' && '17c2bfbabf5c396a4bcac39a2c27407acd7e1b7c' || github.sha }}
+            - name: Start database services
+              if: steps.schema-cache.outputs.cache-matched-key == ''
+              env:
+                  COMPOSE_FILE: docker-compose.dev.yml:docker-compose.profiles.yml
+              run: nohup bin/ci-wait-for-docker launch --background --down db redis7 clickhouse </dev/null >"${RUNNER_TEMP:-/tmp}/compose-launch.log" 2>&1
+            - name: Set up Python
+              if: steps.schema-cache.outputs.cache-matched-key == ''
+              uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+              with:
+                  # The base commit can pin a different Python than this workflow.
+                  python-version-file: pyproject.toml
+                  token: ${{ secrets.POSTHOG_BOT_PAT }}
+            - name: Install uv
+              id: setup-uv
+              if: steps.schema-cache.outputs.cache-matched-key == ''
+              uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+              with:
+                  version: '0.13.10'
+                  enable-cache: true
+                  cache-dependency-glob: uv.lock
+                  save-cache: false
+                  prune-cache: true
+            - name: Install SAML dependencies
+              if: steps.schema-cache.outputs.cache-matched-key == '' && steps.setup-uv.outputs.cache-hit != 'true'
+              run: sudo rm -f /etc/apt/sources.list.d/*twingate* && sudo apt-get update && sudo apt-get install -y libxml2-dev libxmlsec1-dev libxmlsec1-openssl
+            - name: Install Python dependencies
+              if: steps.schema-cache.outputs.cache-matched-key == ''
+              timeout-minutes: 5
+              run: UV_PROJECT_ENVIRONMENT=$pythonLocation timeout --kill-after=10s "$PY_DEPS_SYNC_TIMEOUT" uv sync --frozen --dev
+            - name: Wait for database services
+              if: steps.schema-cache.outputs.cache-matched-key == ''
+              env:
+                  COMPOSE_FILE: docker-compose.dev.yml:docker-compose.profiles.yml
+                  WAIT_FOR_DOCKER_TIMEOUT: 900
+              run: |
+                  status=0
+                  bin/ci-wait-for-docker wait --only db redis7 clickhouse || status=$?
+                  echo "::group::Docker launch log and container timeline"
+                  cat "${RUNNER_TEMP:-/tmp}/compose-launch.log" 2>/dev/null || true
+                  docker ps -a -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+                    | xargs -r docker inspect --format '{{.State.StartedAt}} {{.Name}} created={{.Created}}{{if .State.Health}} health={{.State.Health.Status}}{{end}}' \
+                    | sort || true
+                  echo "::endgroup::"
+                  exit "$status"
+            - name: Build schema dump
+              if: steps.schema-cache.outputs.cache-matched-key == ''
+              run: |
+                  set -e
+                  set -o pipefail
+                  python manage.py migrate
+                  (docker compose -f docker-compose.dev.yml exec -T db pg_dump --schema-only --clean --if-exists -U posthog posthog && \
+                   docker compose -f docker-compose.dev.yml exec -T db pg_dump --data-only --table=django_migrations -U posthog posthog) | gzip > schema.sql.gz
+                  gunzip -t schema.sql.gz
+            - name: Save schema cache
+              if: steps.schema-cache.outputs.cache-matched-key == ''
+              uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+              with:
+                  path: schema.sql.gz
+                  key: ${{ 'posthog-schema-mig-luxorbench' || 'posthog-schema-master-luxorbench' || format('posthog-schema-run-{0}', github.run_id) }}
+
+    django:
+        needs: ["prime-schema-cache"]
+        # Run legacy pytest if:
+        # 1. Legacy code directly changed (ee/, posthog/)
+        # 2. OR product changes affect legacy code (turbo-discover outputs run_legacy=true)
+        # 3. OR turbo-discover itself failed (conservative: run Django on detection failure)
+        # 4. OR a product-only change has events_json paths to run. build_django_matrix
+        #    then builds only the events_json rows, because the Django suite does not run.
+        # The non-empty include guard covers drafts in skip mode and selected runs
+        # that chose zero files — an empty matrix would otherwise fail the job.
+        # A status function is required to inspect dependency results after failures.
+        # Use !cancelled(), not always(), so superseded matrix jobs still receive cancellation.
+        if: ${{ !cancelled() }}
+        # increase for tmate testing
+        timeout-minutes: 45
+        name: Django tests – ${{ matrix.segment }}${{ matrix.compat && ' compat' || '' }}${{ matrix.json-targets && ' json-targets' || '' }} (persons-on-events ${{ (matrix.segment == 'Core' && !matrix.person-on-events && !matrix.compat) && 'on' || 'off' }}, events schema ${{ matrix.new-events-schema && 'json' || 'legacy' }}), Py ${{ matrix.python-version }}, ${{ matrix.clickhouse-server-image }} (${{matrix.group}}/${{ matrix.concurrency }})
+        # Shards restore the master-primed schema cache (turbo-discover key + check-migrations
+        # save), so they skip migrations once a master run has warmed Depot Cache.
+        runs-on: luxor-ubuntu-medium-4c-8g
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - {"segment": "Core", "person-on-events": false, "new-events-schema": false, "python-version": "3.14.10", "clickhouse-server-image": "ghcr.io/posthog/clickhouse-posthog:26.9.5.2-posthog-c73aad4ad67d", "concurrency": 10, "group": 1, "artifact_key": "core-1", "compat": false}
+        steps:
+            # The default ref, which is the PR merge commit. turbo-discover selects the test files
+            # from this tree, so a checkout of any other ref can lack a file that the selection lists.
+            - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+            - name: Bench probe (runner shape)
+              shell: bash
+              run: |
+                  echo "runner: $LUXOR_BENCH_RUNNER"; nproc; free -g; df -h / | tail -1
+                  docker info 2>/dev/null | grep -iA3 'registry mirrors' || echo "no registry mirrors"
+            - name: Restore published test durations
+              shell: bash
+              run: tar -xzf .luxor/bench/test-durations.tar.gz && ls -la .test_durations*
+            - name: Install signal-fanout
+              shell: bash
+              run: sudo install -m 0755 .github/scripts/signal-fanout /usr/local/bin/signal-fanout
+            - name: Clean up data directories with container permissions
+              run: |
+                  # Use docker to clean up files created by containers
+                  [ -d "data" ] && docker run --rm -v "$(pwd)/data:/data" alpine sh -c "rm -rf /data/seaweedfs /data/minio" || true
+              continue-on-error: true
+            - name: 'Safeguard: ensure no stray Python modules at product root'
+              run: |
+                  echo "Checking that products/* only contain backend/, frontend/, or shared/ as Python code roots..."
+                  BAD_FILES=$(find products -maxdepth 2 -type f -name "*.py" ! -path "*/backend/*" ! -name "__init__.py" ! -name "conftest.py" -o -maxdepth 2 -type d -name "migrations" ! -path "*/backend/*")
+                  if [ -n "$BAD_FILES" ]; then
+                    echo "❌ Found Python code or migrations outside backend/:"
+                    echo "$BAD_FILES"
+                    echo "Please move these into the appropriate backend/ folder."
+                    exit 1
+                  fi
+                  echo "✅ No stray Python files or migrations found at product roots."
+            # Pre-tests
+            # Copies the fully versioned UDF xml file for use in CI testing
+            - name: Log in to Docker Hub
+              if: ${{ vars.DOCKERHUB_USER != '' && secrets.DOCKERHUB_TOKEN != '' }}
+              continue-on-error: true
+              uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+              with:
+                  username: ${{ vars.DOCKERHUB_USER }}
+                  password: ${{ secrets.DOCKERHUB_TOKEN }}
+            - name: Stop/Start stack with Docker Compose
+              shell: bash
+              env:
+                  COMPOSE_FILE: docker-compose.dev.yml:docker-compose.profiles.yml
+                  COMPOSE_PROFILES: temporal,azure
+                  CLICKHOUSE_SERVER_IMAGE: ${{ matrix.clickhouse-server-image || 'ghcr.io/posthog/clickhouse-posthog:26.9.5.2-posthog-c73aad4ad67d' }}
+                  WAIT_FOR_DOCKER_LAUNCH_RETRY_DELAY: 5
+              run: |
+                  cp posthog/user_scripts/latest_user_defined_function.xml docker/clickhouse/user_defined_function.xml
+                  nohup bin/ci-wait-for-docker launch --background --down-all-profiles </dev/null >"${RUNNER_TEMP:-/tmp}/compose-launch.log" 2>&1
+            - name: Add service hostnames to /etc/hosts
+              shell: bash
+              run: echo "127.0.0.1 db redis7 kafka clickhouse clickhouse-coordinator objectstorage seaweedfs temporal" | sudo tee -a /etc/hosts
+            - name: Restore Python tool cache
+              id: python-toolcache
+              timeout-minutes: 2
+              continue-on-error: true
+              uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+              with:
+                  path: ${{ runner.tool_cache }}/Python/${{ matrix.python-version }}
+                  key: python-toolcache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.python-version }}
+            - name: Set up Python
+              uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+              with:
+                  python-version: ${{ matrix.python-version }}
+                  token: ${{ steps.setup-gh-token.outputs.token || github.token }}
+            - name: Save Python tool cache
+              if: env.IS_MASTER == 'true' && steps.python-toolcache.outputs.cache-hit != 'true'
+              uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+              with:
+                  path: ${{ runner.tool_cache }}/Python/${{ matrix.python-version }}
+                  key: python-toolcache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.python-version }}
+            # Direct install: Tests run the explicit PR head, which may predate the local action.
+            - name: Install uv
+              id: setup-uv-tests
+              uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+              with:
+                  version: '0.13.10'
+                  enable-cache: true
+                  cache-dependency-glob: uv.lock
+                  save-cache: ${{ env.IS_MASTER == 'true' }}
+                  prune-cache: true
+            - name: Install SAML (python3-saml) dependencies
+              if: ${{ 'true' == 'true' && steps.setup-uv-tests.outputs.cache-hit != 'true' }}
+              shell: bash
+              run: |
+                  sudo rm -f /etc/apt/sources.list.d/*twingate* && sudo apt-get update && sudo apt-get install libxml2-dev libxmlsec1-dev libxmlsec1-openssl
+            - name: Install sqlx-cli
+              if: ${{ 'true' == 'true' }}
+              uses: ./.depot/actions/setup-sqlx-cli
+            - name: Determine if hogql-parser has changed compared to upstream master
+              shell: bash
+              id: hogql-parser-diff
+              run: |
+                  git fetch --no-tags --prune --depth=1 https://github.com/PostHog/posthog.git master
+                  changed=$(git diff --quiet HEAD FETCH_HEAD -- common/hogql_parser/ && echo "false" || echo "true")
+                  echo "changed=$changed" >> $GITHUB_OUTPUT
+            # tests would intermittently fail in GH actions
+            # with exit code 134 _after passing_ all tests
+            # this appears to fix it
+            # absolute wild tbh https://stackoverflow.com/a/75503402
+
+            # Cache Qt library packages to reduce network dependency and flakiness
+            # Using cache-apt-pkgs-action instead of setup-qt-libs to avoid network issues
+            - name: Cache and install Qt libraries
+              uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+              with:
+                  packages: libegl1 libdbus-1-3 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xinerama0 libxcb-xinput0 libxcb-xfixes0 x11-utils libxcb-cursor0 libopengl0
+                  version: 1.0
+            - name: Install Python dependencies
+              shell: bash
+              timeout-minutes: 5
+              run: |
+                  UV_PROJECT_ENVIRONMENT=$pythonLocation timeout --kill-after=10s "$PY_DEPS_SYNC_TIMEOUT" uv sync --frozen --dev
+            # Only the events_json rows can run product tests. Core, POE and compat rows run posthog/
+            # and ee/ alone, and no test there reaches the canvas builder.
+            - name: Set up Node.js for canvas builder
+              if: ${{ 'true' == 'true' && matrix.segment == 'Core' && matrix.json-targets && hashFiles('products/canvas/packages/canvas_builder/package.json') != '' }}
+              uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+              with:
+                  node-version-file: .nvmrc
+                  token: ${{ steps.setup-gh-token.outputs.token || github.token }}
+            # A single `npm ci` on an empty npm cache intermittently fails with EEXIST or ENOENT on a
+            # `_cacache/tmp` file, with no other process using the cache.
+            - name: Install canvas builder dependencies
+              if: ${{ 'true' == 'true' && matrix.segment == 'Core' && matrix.json-targets }}
+              shell: bash
+              run: |
+                  if [[ -f products/canvas/packages/canvas_builder/package.json ]]; then
+                      npm ci --ignore-scripts --omit=dev --no-audit --no-fund --prefix products/canvas/packages/canvas_builder
+                  fi
+            - name: Install the working version of hogql-parser
+              if: ${{ 'true' == 'true' && steps.hogql-parser-diff.outputs.changed == 'true' }}
+              shell: bash
+              # This is not cached, because the current HEAD version of hogql-parser must be built if it has
+              # changed (requirements.txt has the already-published version)
+              run: |
+                  # Short budget: the `||` mirror is the real fallback for a host that is down.
+                  fetch=(curl --fail --location --retry 3 --retry-all-errors --retry-max-time 30 --connect-timeout 10)
+                  "${fetch[@]}" https://www.antlr.org/download/antlr4-cpp-runtime-4.13.1-source.zip --output antlr4-source.zip \
+                      || "${fetch[@]}" https://raw.githubusercontent.com/antlr/website-antlr4/gh-pages/download/antlr4-cpp-runtime-4.13.1-source.zip --output antlr4-source.zip
+                  # Check that the downloaded archive is the expected runtime - a security measure
+                  anltr_known_md5sum="c875c148991aacd043f733827644a76f"
+                  antlr_found_ms5sum="$(md5sum antlr4-source.zip | cut -d' ' -f1)"
+                  if [[ "$anltr_known_md5sum" != "$antlr_found_ms5sum" ]]; then
+                      echo "Unexpected MD5 sum of antlr4-source.zip!"
+                      echo "Known: $anltr_known_md5sum"
+                      echo "Found: $antlr_found_ms5sum"
+                      exit 64
+                  fi
+                  unzip antlr4-source.zip -d antlr4-source && cd antlr4-source
+                  cmake .
+                  DESTDIR=out make install
+                  sudo cp -r out/usr/local/include/antlr4-runtime /usr/include/
+                  sudo cp out/usr/local/lib/libantlr4-runtime.so* /usr/lib/
+                  sudo ldconfig
+                  cd ..
+                  pip install ./common/hogql_parser
+            - name: Download the working version of hogql-parser-rs
+              if: ${{ 'true' == 'true' && 'false' == 'true' }}
+              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              with:
+                  name: hogql-parser-rs-wheel
+                  path: ${{ runner.temp }}/hogql-parser-rs-wheel
+            - name: Install the working version of hogql-parser-rs
+              if: ${{ 'true' == 'true' && 'false' == 'true' }}
+              shell: bash
+              run: |
+                  shopt -s nullglob
+                  wheels=("$RUNNER_TEMP"/hogql-parser-rs-wheel/hogql_parser_rs-*.whl)
+                  if [[ ${#wheels[@]} -ne 1 ]]; then
+                      echo "::error::Expected one hogql_parser_rs wheel, found ${#wheels[@]}"
+                      exit 1
+                  fi
+                  python -m pip install --no-deps --force-reinstall "${wheels[0]}"
+            - name: Set up needed files
+              shell: bash
+              run: |
+                  mkdir -p frontend/dist
+                  touch frontend/dist/index.html
+                  touch frontend/dist/layout.html
+                  touch frontend/dist/exporter.html
+                  ./bin/download-mmdb
+            - name: Wait for Docker services
+              shell: bash
+              # Read-only health poll for core services only. Can't use --wait here
+              # because it blocks on ALL project containers including temporal, which
+              # boots slowly (auto-setup runs DB migrations). Temporal was started in
+              # background above and will be ready by the time temporal tests run.
+              env:
+                  COMPOSE_FILE: docker-compose.dev.yml:docker-compose.profiles.yml
+                  COMPOSE_PROFILES: temporal,azure
+                  CLICKHOUSE_SERVER_IMAGE: ${{ matrix.clickhouse-server-image || 'ghcr.io/posthog/clickhouse-posthog:26.9.5.2-posthog-c73aad4ad67d' }}
+              run: |
+                  status=0
+                  bin/ci-wait-for-docker wait || status=$?
+                  echo "::group::Docker launch log and container timeline"
+                  cat "${RUNNER_TEMP:-/tmp}/compose-launch.log" 2>/dev/null || true
+                  docker ps -a -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+                    | xargs -r docker inspect --format '{{.State.StartedAt}} {{.Name}} created={{.Created}}{{if .State.Health}} health={{.State.Health.Status}}{{end}}' \
+                    | sort || true
+                  echo "::endgroup::"
+                  exit "$status"
+            - name: Restore schema cache from master
+              if: ${{ true }}
+              timeout-minutes: 4
+              continue-on-error: true
+              uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+              with:
+                  path: schema.sql.gz
+                  # Prefer the shared content key; fall back to the exact base SHA key,
+                  # then to the dumps of older migration sets in the base's history. Right
+                  # after a migration lands on master both exact keys miss until ci-backend
+                  # re-dumps, and pytest's keepdb migrate tops an older dump up in seconds,
+                  # far faster than a from-scratch migrate.
+                  key: ${{ 'posthog-schema-mig-luxorbench' || 'posthog-schema-master-luxorbench' || format('posthog-schema-run-{0}', github.run_id) }}
+                  restore-keys: |
+                      ${{ 'posthog-schema-master-luxorbench' }}
+                      ${{ '' }}
+            - name: Prime test_posthog from cached schema
+              # Treat cache problems as misses; the migrate step below rebuilds the DB
+              # whenever this one reports restored=false.
+              id: prime-schema
+              if: ${{ true }}
+              run: |
+                  echo "restored=false" >> "$GITHUB_OUTPUT"
+                  if [ ! -f schema.sql.gz ]; then
+                      echo "::notice::Schema cache miss; the migrate step will build test_posthog"
+                      exit 0
+                  fi
+                  mkdir -p .postgres-backups
+                  mv schema.sql.gz .postgres-backups/schema-latest.sql.gz
+                  if ./bin/hogli db:restore-test-db; then
+                      echo "restored=true" >> "$GITHUB_OUTPUT"
+                  else
+                      echo "::warning::Schema restore failed (stale/incompatible cached dump?); the migrate step will build test_posthog"
+                  fi
+            - name: Migrate test_posthog from scratch
+              # Any run without a restored schema cache (dispatches, cache misses)
+              # replays the full migration chain here, in a process that exits
+              # before tests: the executor's memory high-water stays resident in
+              # whichever process runs it, and pytest must not carry it through the
+              # test phase. pytest --reuse-db adopts the DB like the PR prime above;
+              # any failure falls back to the in-pytest migrate.
+              if: ${{ steps.prime-schema.outputs.restored != 'true' }}
+              env:
+                  DATABASE_URL: postgres://posthog:posthog@localhost:5432/test_posthog
+              run: |
+                  admin_psql() { docker compose -f docker-compose.dev.yml exec -T db psql -U posthog postgres "$@"; }
+                  if ! admin_psql -c "DROP DATABASE IF EXISTS test_posthog;" -c "CREATE DATABASE test_posthog;"; then
+                      echo "::warning::Could not recreate test_posthog; pytest --reuse-db will run the full migrate itself"
+                      exit 0
+                  fi
+                  if ! python manage.py migrate; then
+                      echo "::warning::Out-of-process migrate failed; pytest --reuse-db will run the full migrate itself"
+                      admin_psql -c "DROP DATABASE IF EXISTS test_posthog;" || true
+                  fi
+            - name: Restore test durations from cache
+              timeout-minutes: 2
+              continue-on-error: true
+              uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+              with:
+                  path: .test_durations
+                  key: posthog-test-durations-${{ github.run_id }}
+                  restore-keys: |
+                      posthog-test-durations-
+            - name: Fall back to the last published durations
+              # .test_durations is not in the repo. The timing workflow refreshes the
+              # cache several times a day and publishes the same files as an artifact
+              # of its own runs. On a cache miss (retention lapsed, timing workflow
+              # down for two weeks) take the newest artifact; if that is gone too,
+              # pytest-split splits by count and turbo-discover sizes from file counts
+              # until the next timing run.
+              if: ${{ hashFiles('.test_durations') == '' }}
+              continue-on-error: true
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci-backend-update-test-timing.yml \
+                      --branch master --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+                  if [ -z "$run_id" ]; then
+                      echo "::warning::No successful timing run to fall back to, sharding without durations"
+                      exit 0
+                  fi
+                  gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name test-durations --dir . \
+                      || echo "::warning::Timing artifact of run $run_id unavailable, sharding without durations"
+            - name: Restore per-segment test durations from cache
+              timeout-minutes: 2
+              continue-on-error: true
+              uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+              with:
+                  path: |
+                      .test_durations.core
+                      .test_durations.temporal
+                  key: posthog-segment-durations-${{ github.run_id }}
+                  restore-keys: |
+                      posthog-segment-durations-
+            - name: Restore Temporal test servers
+              id: temporal-test-servers
+              uses: ./.depot/actions/temporal-test-servers
+            # Tests
+            - name: Set snapshot update flags
+              if: ${{ 'true' == 'true' && ('update' == 'update' || matrix.person-on-events) }}
+              shell: bash
+              run: echo "PYTEST_ARGS=--snapshot-update --snapshot-warn-unused" >> "$GITHUB_ENV"
+            - name: Set compat snapshot flags
+              if: ${{ 'true' == 'true' && matrix.compat }}
+              shell: bash
+              run: echo "PYTEST_ARGS=--snapshot-update --snapshot-warn-unused" >> "$GITHUB_ENV"
+            - name: Set check-mode snapshot flags
+              if: ${{ 'true' == 'true' && 'update' != 'update' && !matrix.person-on-events && !matrix.compat }}
+              shell: bash
+              run: echo "PYTEST_ARGS=--snapshot-warn-unused" >> "$GITHUB_ENV"
+            - name: Log test environment diagnostics
+              if: ${{ 'true' == 'true' && matrix.segment == 'Core' }}
+              shell: bash
+              env:
+                  SHARD_GROUP: ${{ matrix.group }}
+                  SHARD_CONCURRENCY: ${{ matrix.concurrency }}
+                  CLICKHOUSE_IMAGE: ${{ matrix.clickhouse-server-image }}
+                  CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA: ${{ matrix.new-events-schema && 'true' || 'false' }}
+                  COMMIT_SHA: ${{ github.sha }}
+                  BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+              run: |
+                  echo "=== Test Environment Diagnostics ==="
+                  echo "Shard: $SHARD_GROUP/$SHARD_CONCURRENCY"
+                  echo "Python version: $(python --version)"
+                  echo "ClickHouse version: $CLICKHOUSE_IMAGE"
+                  echo "Events schema: $CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA"
+                  echo "Commit: $COMMIT_SHA"
+                  echo "Branch: $BRANCH_NAME"
+                  echo "Runner: $(uname -a)"
+                  echo "Memory: $(free -h | head -2)"
+                  echo "Disk: $(df -h / | tail -1)"
+                  echo "Docker containers:"
+                  docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" || true
+                  echo "==================================="
+            - name: Download the run's sharding plan snapshot
+              # Pin every attempt to the plan turbo-discover snapshotted (rationale on
+              # that step); a missing snapshot falls back to the floating caches above.
+              id: pinned-plan
+              continue-on-error: true
+              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              with:
+                  name: test-durations-plan
+                  path: /tmp/test-durations-plan
+
+            - name: Apply the pinned sharding plan
+              if: ${{ steps.pinned-plan.outcome == 'success' }}
+              shell: bash
+              run: |
+                  if [ ! -f /tmp/test-durations-plan/.test_durations ]; then
+                      echo "::warning::Sharding-plan snapshot is incomplete, keeping the floating cache restores"
+                      exit 0
+                  fi
+                  # rm first so segment files the snapshot lacks don't survive the floating restore
+                  rm -f .test_durations.core .test_durations.temporal
+                  cp /tmp/test-durations-plan/.test_durations .test_durations
+                  for f in .test_durations.core .test_durations.temporal events-schema-prune.json; do
+                      if [ -f "/tmp/test-durations-plan/$f" ]; then cp "/tmp/test-durations-plan/$f" "$f"; fi
+                  done
+                  echo "Sharding plan pinned to this run's snapshot"
+
+            - name: Warn when a re-run reshards unpinned
+              if: ${{ github.run_attempt != '1' && steps.pinned-plan.outcome != 'success' }}
+              shell: bash
+              run: echo "::warning::Sharding-plan snapshot unavailable, this re-run reshards from the floating timing caches and may not re-execute tests that failed in earlier attempts"
+
+            - name: Run Core tests
+              continue-on-error: true
+              id: run-core-tests
+              timeout-minutes: 20
+              if: ${{ 'true' == 'true' && matrix.segment == 'Core' }}
+              env:
+                  # Person-on-events v2 reads are the production default for every
+                  # project created since 2024-06-14, so the full Core rows run with the
+                  # mode on. matrix.person-on-events marks the safeguard allowlist leg
+                  # that keeps the legacy joined mode covered, not the mode itself: every
+                  # other condition keyed on it (targets, snapshot ownership, timing
+                  # artifacts) selects the leg. Compat rows run the legacy mode as well,
+                  # as the old-server safeguard.
+                  # marker: person-on-events-default. The run block below greps the
+                  # checked-out workflow for this token to tell a head that carries the
+                  # flip from one that predates it.
+                  PERSON_ON_EVENTS_V2_ENABLED: ${{ !matrix.person-on-events && !matrix.compat && 'true' || 'false' }}
+                  CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA: ${{ matrix.new-events-schema && 'true' || 'false' }}
+                  BATCH_EXPORTS_NEW_EVENTS_TABLE_ROLLOUT_PERCENTAGE: ${{ matrix.new-events-schema && '100' || '0' }}
+                  MODE: ${{ 'full' }}
+                  CORE_FILES: ${{ fromJSON('' || '{}').core_files }}
+                  POE_FILES: ${{ fromJSON('' || '{}').poe_files }}
+                  COMPAT_FILES: ${{ fromJSON('' || '{}').compat_files }}
+                  JSON_TARGETS: ${{ matrix.json-targets && 'true' || 'false' }}
+                  # The narrowed events_json paths. Empty when the row takes the whole list.
+                  JSON_TARGETS_FILES: ${{ fromJSON('' || '{}').json_targets_files }}
+                  # devex: measure core (posthog/ee) coverage on PRs to size the gap vs products. sysmon = low overhead.
+                  COVERAGE_CORE: sysmon
+                  # The coverage report skips narrowed runs, so
+                  # instrumenting one is pure overhead, and the events_json rows rerun
+                  # tests the legacy rows already measure.
+                  COV_ARGS: ${{ github.event_name == 'pull_request' && 'full' != 'selected' && !matrix.json-targets && '--cov=posthog --cov=ee --cov-config=.github/coverage-core.cfg --cov-report=' || '' }}
+              shell: 'signal-fanout bash --noprofile --norc -eo pipefail {0}'
+              run: |
+                  unset GITHUB_TOKEN # reserved var injected by Depot CI; can't override via env: (see workflow env note)
+                  set +e
+                  # Enable retries only when the checkout includes retry diagnostics.
+                  RETRY_ARGS=()
+                  if grep -qF '"posthog.runner_name"' posthog/conftest.py; then
+                      RETRY_ARGS=(--force-reruns 1 --reruns-delay 1)
+                  fi
+                  # A missing --cov-config file aborts pytest, so skip coverage if it is absent.
+                  if [[ -n "$COV_ARGS" && ! -f .github/coverage-core.cfg ]]; then
+                      COV_ARGS=""
+                  fi
+                  # A checkout without the matching test pins must use legacy mode.
+                  if [[ "$PERSON_ON_EVENTS_V2_ENABLED" == "true" ]] && ! grep -qF "marker: person-on-events-default" .depot/workflows/ci-backend.yml; then
+                      echo "::notice::Checked-out revision predates the person-on-events default, running Core in legacy mode"
+                      export PERSON_ON_EVENTS_V2_ENABLED=false
+                  fi
+                  # Unsupported pytest-split flags abort collection, so probe the installed plugin.
+                  SPLITTING_ALGORITHM=duration_based_chunks
+                  SPLIT_GRANULARITY=()
+                  if python -c "from pytest_split.algorithms import Algorithms; from pytest_split.plugin import PytestSplitFilePlugin; raise SystemExit(0 if 'optimal_chunks' in Algorithms.names() else 1)" 2>/dev/null; then
+                      SPLITTING_ALGORITHM=optimal_chunks
+                      SPLIT_GRANULARITY=(--split-granularity=file)
+                      # Scope the file-mode plan to Core's clean per-segment durations when the
+                      # pinned pytest-split supports it; only persons-on-events-off, non-compat Core
+                      # matches the .core run-set (the events_json rows do not), and a missing
+                      # file falls back to the union. A selected run needs a plugin that scopes
+                      # the plan file to its targets.
+                      PLAN_CAPABILITY=SUPPORTS_SPLIT_PLAN_PATH
+                      if [[ "$MODE" == "selected" ]]; then
+                          PLAN_CAPABILITY=SCOPES_SPLIT_PLAN_PATH
+                      fi
+                      if [ -f .test_durations.core ] && [[ "${{ matrix.person-on-events }}" != "true" ]] && [[ "${{ matrix.compat }}" != "true" ]] && [[ "$JSON_TARGETS" != "true" ]] && python -c "from pytest_split.plugin import $PLAN_CAPABILITY" 2>/dev/null; then
+                          SPLIT_GRANULARITY+=(--split-plan-path .test_durations.core)
+                      fi
+                  fi
+                  if [[ "$JSON_TARGETS" == "true" ]]; then
+                      # The events_json leg. The job checks out the PR head, and a head without
+                      # the list also predates the JSON-mode test fixes that came before it, so
+                      # its listed tests would fail on code the PR did not touch. The merge
+                      # queue's trunk-merge/** head always has the list, so the gate still runs.
+                      if [[ ! -f .github/new-events-schema-targets.txt ]]; then
+                          echo "::notice::The checked-out revision predates .github/new-events-schema-targets.txt, so the events_json leg runs nothing until this branch rebases onto master"
+                          exit 0
+                      fi
+                      # A narrowed run hands over its paths, and every other run takes the
+                      # whole list. Parse it the way turbo-discover.js does.
+                      if [[ -n "$JSON_TARGETS_FILES" ]]; then
+                          read -r -a json_candidates <<< "$JSON_TARGETS_FILES"
+                      else
+                          mapfile -t json_candidates < <(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's:/*$::' -e '/^$/d' .github/new-events-schema-targets.txt)
+                      fi
+                      # The PR head can lack a path that the merged list names. pytest stops
+                      # with a usage error on a missing path, so skip that path and say so.
+                      json_targets=()
+                      for target in "${json_candidates[@]}"; do
+                          if [[ -e "$target" ]]; then
+                              json_targets+=("$target")
+                          else
+                              echo "::warning::events_json path $target does not exist in this checkout, so it does not run"
+                          fi
+                      done
+                      if [[ ${#json_targets[@]} -eq 0 ]]; then
+                          exit 0
+                      fi
+                      JSON_SPLIT=()
+                      if [[ "${{ matrix.concurrency }}" -gt 1 ]]; then
+                          JSON_SPLIT=(--splits "${{ matrix.concurrency }}" --group "${{ matrix.group }}"
+                                      --splitting-algorithm="$SPLITTING_ALGORITHM" "${SPLIT_GRANULARITY[@]}")
+                      fi
+                      if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+                          # The hourly run keeps every listed test and records which ones read the
+                          # JSON tables. The timing workflow builds the prune manifest from it.
+                          export POSTHOG_EVENTS_SCHEMA_RECORD_PATH=events-schema-record.json
+                      elif [[ "$GITHUB_EVENT_NAME" == "pull_request" && "$GITHUB_HEAD_REF" != trunk-merge/* && -f events-schema-prune.json ]]; then
+                          # Skips the tests that a recording showed never read the JSON tables. The
+                          # merge queue runs every listed test, so a skipped test whose code starts
+                          # to read those tables still fails before the change reaches master.
+                          export POSTHOG_EVENTS_SCHEMA_PRUNE_MANIFEST=events-schema-prune.json
+                      fi
+                      # No --store-durations, because the timing data describes legacy-table runs only.
+                      # shellcheck disable=SC2086
+                      timeout --signal=INT --kill-after=30s "$TEST_RUN_TIMEOUT" pytest -v --tb=short --reuse-db -o junit_duration_report=call "${json_targets[@]}" \
+                          "${JSON_SPLIT[@]}" \
+                          "${RETRY_ARGS[@]}" -r fEsxXR \
+                          --junitxml=junit-core.xml \
+                          $COV_ARGS \
+                          $PYTEST_ARGS
+                  elif [[ "$MODE" == "selected" ]]; then
+                      # Selected mode: run only the test files chosen by the snob shadow selector.
+                      # Sharded only when build_django_matrix sized the segment above one
+                      # shard. One pytest retry.
+                      if [[ "${{ matrix.compat }}" == "true" ]]; then
+                          targets="$COMPAT_FILES"
+                      elif [[ "${{ matrix.person-on-events }}" == "true" ]]; then
+                          targets="$POE_FILES"
+                      else
+                          targets="$CORE_FILES"
+                      fi
+                      SELECTED_SPLIT=()
+                      if [[ "${{ matrix.concurrency }}" -gt 1 ]]; then
+                          SELECTED_SPLIT=(--splits "${{ matrix.concurrency }}" --group "${{ matrix.group }}"
+                                          --splitting-algorithm="$SPLITTING_ALGORITHM" "${SPLIT_GRANULARITY[@]}")
+                      fi
+                      # shellcheck disable=SC2086
+                      timeout --signal=INT --kill-after=30s "$TEST_RUN_TIMEOUT" pytest -v --tb=short --reuse-db -o junit_duration_report=call $targets \
+                          "${SELECTED_SPLIT[@]}" \
+                          "${RETRY_ARGS[@]}" -r fEsxXR \
+                          --junitxml=junit-core.xml \
+                          $COV_ARGS \
+                          $PYTEST_ARGS
+                  else
+                    full_targets="posthog ee/"
+                    full_ignores=()
+                    if [[ "${{ matrix.compat }}" == "true" ]]; then
+                        full_targets="$CLICKHOUSE_COMPAT_PYTEST_TARGETS"
+                    elif [[ "${{ matrix.person-on-events }}" == "true" ]]; then
+                        full_targets="./posthog/clickhouse/ ee/clickhouse/"
+                        full_ignores+=(--ignore=posthog/hogql_queries --ignore=posthog/hogql)
+                    fi
+                    # shellcheck disable=SC2086
+                    timeout --signal=INT --kill-after=30s "$TEST_RUN_TIMEOUT" pytest -v --tb=short --reuse-db -o junit_duration_report=call $full_targets \
+                        --ignore=posthog/temporal \
+                        --ignore=posthog/dags \
+                        --ignore=common/hogvm/python/test \
+                        --ignore=posthog/test/repo_invariants \
+                        "${full_ignores[@]}" \
+                        --splits ${{ matrix.concurrency }} --group ${{ matrix.group }} \
+                        --durations=1000 --durations-min=1.0 --store-durations \
+                        --pytest-durations=100 \
+                        --splitting-algorithm="$SPLITTING_ALGORITHM" \
+                        "${SPLIT_GRANULARITY[@]}" \
+                        "${RETRY_ARGS[@]}" -r fEsxXR \
+                        --junitxml=junit-core.xml \
+                        $COV_ARGS \
+                        $PYTEST_ARGS
+                  fi
+                  exit_code=$?
+                  set -e
+                  if [ $exit_code -eq 124 ] || { [ $exit_code -eq 137 ] && [ "$SECONDS" -ge "${TEST_RUN_TIMEOUT%s}" ]; }; then
+                      echo "::error::The tests ran longer than $TEST_RUN_TIMEOUT and were stopped"
+                      echo "timed_out=true" >> "$GITHUB_OUTPUT"
+                      exit 124
+                  elif [ $exit_code -eq 5 ]; then
+                      echo "No tests collected for this shard, this is expected when splitting tests"
+                      exit 0
+                  else
+                      exit $exit_code
+                  fi
+
+            - name: Log test environment diagnostics
+              if: ${{ 'true' == 'true' && matrix.segment == 'Temporal' }}
+              shell: bash
+              env:
+                  SHARD_GROUP: ${{ matrix.group }}
+                  SHARD_CONCURRENCY: ${{ matrix.concurrency }}
+                  CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA: ${{ matrix.new-events-schema && 'true' || 'false' }}
+                  COMMIT_SHA: ${{ github.sha }}
+                  BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+              run: |
+                  echo "=== Test Environment Diagnostics ==="
+                  echo "Shard: $SHARD_GROUP/$SHARD_CONCURRENCY"
+                  echo "Python version: $(python --version)"
+                  echo "Events schema: $CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA"
+                  echo "Commit: $COMMIT_SHA"
+                  echo "Branch: $BRANCH_NAME"
+                  echo "Runner: $(uname -a)"
+                  echo "Memory: $(free -h | head -2)"
+                  echo "Disk: $(df -h / | tail -1)"
+                  echo "Docker containers:"
+                  docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" || true
+                  echo "==================================="
+            - name: Run Temporal tests
+              continue-on-error: true
+              id: run-temporal-tests
+              timeout-minutes: 20
+              if: ${{ 'true' == 'true' && matrix.segment == 'Temporal' }}
+              shell: 'signal-fanout bash --noprofile --norc -eo pipefail {0}'
+              env:
+                  AWS_S3_ALLOW_UNSAFE_RENAME: 'true'
+                  MODAL_TOKEN_ID: ${{ 'false' == 'true' && secrets.MODAL_TOKEN_ID || '' }}
+                  MODAL_TOKEN_SECRET: ${{ 'false' == 'true' && secrets.MODAL_TOKEN_SECRET || '' }}
+                  CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA: ${{ matrix.new-events-schema && 'true' || 'false' }}
+                  BATCH_EXPORTS_NEW_EVENTS_TABLE_ROLLOUT_PERCENTAGE: ${{ matrix.new-events-schema && '100' || '0' }}
+                  MODE: ${{ 'full' }}
+                  TEMPORAL_FILES: ${{ fromJSON('' || '{}').temporal_files }}
+              run: |
+                  unset GITHUB_TOKEN # reserved var injected by Depot CI; can't override via env: (see workflow env note)
+                  set +e
+                  # Open PR heads must have retry diagnostics before blanket retries are enabled.
+                  RETRY_ARGS=()
+                  if grep -qF '"posthog.runner_name"' posthog/conftest.py; then
+                      RETRY_ARGS=(--force-reruns 1 --reruns-delay 1)
+                  fi
+                  # Pick the split algorithm and granularity at runtime (see Run Core tests).
+                  SPLITTING_ALGORITHM=duration_based_chunks
+                  SPLIT_GRANULARITY=()
+                  if python -c "from pytest_split.algorithms import Algorithms; from pytest_split.plugin import PytestSplitFilePlugin; raise SystemExit(0 if 'optimal_chunks' in Algorithms.names() else 1)" 2>/dev/null; then
+                      SPLITTING_ALGORITHM=optimal_chunks
+                      SPLIT_GRANULARITY=(--split-granularity=file)
+                      # Plan path disabled while the cached plan predates the temporal
+                      # routing move, see the .github workflow for the full note.
+                      :
+                  fi
+                  # Depot-only quarantine: the data-modeling materialize path (get_s3_client) 403s on
+                  # MinIO on Depot-native CI only — MinIO itself is reachable with the standard test creds
+                  # (verified via boto3 LIST/CREATE/HEAD), so root cause is env-specific and not yet
+                  # isolated (tracked for follow-up). All three tests below run that materialize path; the
+                  # two timeout tests fail downstream (hogql_table never reached).
+                  # The --deselect guards stay on both branches so a selected run can't re-enable them.
+                  if [[ "$MODE" == "selected" ]]; then
+                      # Selected mode uses the same single-retry budget as the full run.
+                      SELECTED_SPLIT=()
+                      if [[ "${{ matrix.concurrency }}" -gt 1 ]]; then
+                          SELECTED_SPLIT=(--splits "${{ matrix.concurrency }}" --group "${{ matrix.group }}"
+                                          --splitting-algorithm="$SPLITTING_ALGORITHM" "${SPLIT_GRANULARITY[@]}")
+                      fi
+                      # shellcheck disable=SC2086
+                      timeout --signal=INT --kill-after=30s "$TEST_RUN_TIMEOUT" pytest -v --tb=short --reuse-db -o junit_duration_report=call $TEMPORAL_FILES \
+                          "${SELECTED_SPLIT[@]}" \
+                          "${RETRY_ARGS[@]}" -r fEsxXR \
+                          --junitxml=junit-temporal.xml \
+                          $PYTEST_ARGS
+                  else
+                      # No per-test pytest --timeout; rely on TEST_RUN_TIMEOUT as the single
+                      # safety net. The per-test timeout also terminates the whole process, so it adds
+                      # no protection beyond that bound.
+                      timeout --signal=INT --kill-after=30s "$TEST_RUN_TIMEOUT" pytest -v --tb=short --reuse-db -o junit_duration_report=call posthog/temporal products/signals/backend/emission \
+                          --splits ${{ matrix.concurrency }} --group ${{ matrix.group }} \
+                          --durations=100 --durations-min=1.0 --store-durations \
+                          --pytest-durations=100 \
+                          --splitting-algorithm="$SPLITTING_ALGORITHM" \
+                          "${SPLIT_GRANULARITY[@]}" \
+                          "${RETRY_ARGS[@]}" -r fEsxXR \
+                          --junitxml=junit-temporal.xml \
+                          $PYTEST_ARGS
+                  fi
+                  exit_code=$?
+                  set -e
+                  if [ $exit_code -eq 124 ] || { [ $exit_code -eq 137 ] && [ "$SECONDS" -ge "${TEST_RUN_TIMEOUT%s}" ]; }; then
+                      echo "::error::The tests ran longer than $TEST_RUN_TIMEOUT and were stopped"
+                      echo "timed_out=true" >> "$GITHUB_OUTPUT"
+                      exit 124
+                  elif [ $exit_code -eq 5 ]; then
+                      echo "No tests collected for this shard, this is expected when splitting tests"
+                      exit 0
+                  else
+                      exit $exit_code
+                  fi
+            # Post tests
+            - name: Collect Temporal test servers for the cache
+              id: collect-temporal-test-servers
+              if: ${{ !cancelled() && steps.temporal-test-servers.outputs.key != '' && steps.temporal-test-servers.outputs.cache-hit != 'true' && env.IS_MASTER == 'true' }}
+              continue-on-error: true
+              shell: bash
+              env:
+                  CACHE_DIR: ${{ steps.temporal-test-servers.outputs.dir }}
+                  CHECKSUMS: ${{ steps.temporal-test-servers.outputs.checksums }}
+              run: |
+                  # The file names follow sdk-core's naming for a default-version download. Both must be
+                  # present, because a cache entry saved with one binary would serve every later job without the other.
+                  mkdir -p "$CACHE_DIR"
+                  while read -r _ binary; do
+                      for temp_dir in "${TMPDIR:-/tmp}" /tmp; do
+                          if [ -f "$temp_dir/$binary" ] && [ ! -L "$temp_dir/$binary" ]; then
+                              cp "$temp_dir/$binary" "$CACHE_DIR/"
+                              break
+                          fi
+                      done
+                      if [ ! -f "$CACHE_DIR/$binary" ]; then
+                          echo "::warning::$binary was not found in the temp directory, so the Temporal test server cache was not saved"
+                          exit 0
+                      fi
+                  done < "$CHECKSUMS"
+                  if ! (cd "$CACHE_DIR" && sha256sum --check --strict "$CHECKSUMS"); then
+                      echo "::warning::The downloaded Temporal test servers do not match their pinned digests, so the cache was not saved. Update the digests in the temporal-test-servers action."
+                      exit 0
+                  fi
+                  echo "complete=true" >> "$GITHUB_OUTPUT"
+            - name: Save Temporal test servers to cache
+              if: ${{ !cancelled() && steps.collect-temporal-test-servers.outputs.complete == 'true' }}
+              continue-on-error: true
+              uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+              with:
+                  path: ~/.cache/temporal-test-servers
+                  key: ${{ steps.temporal-test-servers.outputs.key }}
+            - name: Show docker compose logs on failure
+              if: ${{ failure() && ('true' == 'true' && steps.run-core-tests.outcome != 'failure' && steps.run-temporal-tests.outcome != 'failure') }}
+              shell: bash
+              run: docker compose -f docker-compose.dev.yml logs
+
+            - name: Upload test results
+              timeout-minutes: 7
+              continue-on-error: true
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              if: ${{ always() }}
+              with:
+                  # Re-run attempts suffix the name: a same-name upload supersedes attempt 1's
+                  # artifact, and the timing reporter needs both to pair a re-run recovery
+                  # (attempt-N pass) with the attempt-1 failure it proves flaky.
+                  name: junit-results-backend-${{ matrix.artifact_key }}${{ github.run_attempt != '1' && format('-attempt{0}', github.run_attempt) || '' }}
+                  path: |
+                      junit-*.xml
+                      !junit-*-retry-failures.xml
+
+            - name: Upload events schema recording
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              if: ${{ always() && matrix.json-targets && github.event_name == 'schedule' }}
+              with:
+                  name: events-schema-record-${{ matrix.artifact_key }}${{ github.run_attempt != '1' && format('-attempt{0}', github.run_attempt) || '' }}
+                  path: events-schema-record.json
+                  # A successful run must carry every shard's recording, because the prune
+                  # manifest is built from successful runs only.
+                  if-no-files-found: error
+                  retention-days: 14
+
+            - name: Archive email renders
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              if: ${{ 'true' == 'true' && matrix.segment == 'Core' && !matrix.person-on-events && !matrix.new-events-schema && !matrix.compat }}
+              with:
+                  name: email_renders-${{ github.sha }}-${{ github.run_attempt }}-${{ matrix.segment }}-${{ matrix.person-on-events }}-${{ matrix.group }}
+                  path: posthog/tasks/test/__emails__
+                  retention-days: 1
+
+            - name: Upload core coverage
+              continue-on-error: true
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              if: ${{ always() && github.event_name == 'pull_request' && 'full' != 'selected' && matrix.segment == 'Core' && !matrix.json-targets }}
+              with:
+                  name: coverage-core-${{ strategy.job-index }}
+                  path: .coverage
+                  include-hidden-files: true
+                  if-no-files-found: ignore
+                  retention-days: 2
+                  overwrite: true # artifacts are immutable per run; re-run shards would 409 otherwise
+
+            - name: Upload updated timing data as artifacts
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              # Upload on master, or on PRs that change timing/sharding scripts (for validation)
+              if: ${{ (env.IS_MASTER == 'true' || 'false' == 'true') && 'true' == 'true' && !matrix.person-on-events && !matrix.new-events-schema && matrix.clickhouse-server-image == 'ghcr.io/posthog/clickhouse-posthog:26.9.5.2-posthog-c73aad4ad67d' }}
+              with:
+                  name: timing_data-${{ matrix.segment }}-${{ matrix.group }}
+                  path: .test_durations
+                  include-hidden-files: true
+                  retention-days: 2
+
+            - name: Prepare snapshot patch
+              id: snapshot-patch
+              if: ${{ 'update' == 'update' && github.event.pull_request.head.repo.full_name == 'PostHog/posthog' && 'true' == 'true' && !matrix.person-on-events && !matrix.compat && steps.run-core-tests.outcome != 'failure' && steps.run-temporal-tests.outcome != 'failure' }}
+              shell: bash
+              # The reruns must write the same schema mode's snapshot file as the main
+              # run, or the new-schema file removed before each rerun never comes back.
+              env:
+                  CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA: ${{ matrix.new-events-schema && 'true' || 'false' }}
+              run: |
+                  # Each schema leg may only ship its own snapshot files. A leg still
+                  # *claims* the other schema mode's snapshot names without writing them,
+                  # so syrupy deletes them from the working tree as unused; scoping the
+                  # patch keeps those deletions out of the committed diff.
+                  if [[ "$CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA" == "true" ]]; then
+                    ambr_pathspec=('*.new_events_schema.ambr')
+                  else
+                    ambr_pathspec=('*.ambr' ':(exclude)*.new_events_schema.ambr')
+                  fi
+                  if [[ -z "$(git ls-files --others --exclude-standard -- "${ambr_pathspec[@]}")" ]] && git diff --quiet -- "${ambr_pathspec[@]}"; then
+                    echo "No snapshot changes"
+                    exit 0
+                  fi
+
+                  unset GITHUB_TOKEN # reserved var injected by Depot CI; can't override via env: (see workflow env note)
+                  .github/scripts/verify-new-snapshots.sh
+                  mkdir -p /tmp/patches
+                  # Stage any new/modified .ambr files so they appear in git diff
+                  git add -N '*.ambr' || true
+                  # Generate patch if there are changes
+                  if ! git diff --quiet -- "${ambr_pathspec[@]}" 2>/dev/null; then
+                    git diff --binary --full-index -- "${ambr_pathspec[@]}" > /tmp/patches/backend-${{ matrix.artifact_key }}.patch
+                    echo "Generated patch with $(wc -l < /tmp/patches/backend-${{ matrix.artifact_key }}.patch) lines"
+                    echo "changed=true" >> "$GITHUB_OUTPUT"
+                  else
+                    echo "No snapshot changes to patch"
+                  fi
+
+            - name: Upload snapshot patch
+              if: ${{ steps.snapshot-patch.outputs.changed == 'true' }}
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              with:
+                  name: snapshot-patch-${{ matrix.artifact_key }}
+                  path: /tmp/patches/
+                  if-no-files-found: ignore
+                  retention-days: 1
+
+            - name: Download the run's Trunk ownership map
+              continue-on-error: true
+              if: ${{ !cancelled() && 'true' == 'true' && env.RUNS_ON_INTERNAL_PR == 'true' && github.repository == 'PostHog/posthog' && github.actor != 'dependabot[bot]' && vars.TRUNK_UPLOAD_ENABLED == 'true' }}
+              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              with:
+                  name: trunk-ownership-map
+                  path: ${{ runner.temp }}/trunk-codeowners
+
+            # The helper sets TRUNK_CODEOWNERS_PATH so Trunk attributes uploaded tests to their owners.
+            - name: Build the Trunk ownership map
+              if: ${{ !cancelled() && 'true' == 'true' && env.RUNS_ON_INTERNAL_PR == 'true' && github.repository == 'PostHog/posthog' && github.actor != 'dependabot[bot]' && vars.TRUNK_UPLOAD_ENABLED == 'true' }}
+              shell: bash
+              run: |
+                  script=.github/scripts/trunk-codeowners.sh
+                  if [ -x "$script" ]; then "$script" "$RUNNER_TEMP/trunk-codeowners" "junit-*.xml"; fi
+
+            - name: Quarantine gate (Core)
+              id: quarantine_gate_core
+              continue-on-error: true
+              if: ${{ !cancelled() && matrix.segment == 'Core' && 'true' == 'true' && env.RUNS_ON_INTERNAL_PR == 'true' && github.repository == 'PostHog/posthog' && github.actor != 'dependabot[bot]' && vars.TRUNK_UPLOAD_ENABLED == 'true' }}
+              uses: trunk-io/analytics-uploader@9886de74a788c450c793109577a4d97bfb3e799f # v2.1.8
+              with:
+                  junit-paths: junit-core.xml,junit-core-retry-failures.xml
+                  org-slug: posthog-inc
+                  test-collection-id: AA6dvTdI # backend-core
+                  # Non-default rows upload under their own variant, so a failure only that mode
+                  # hits does not quarantine the default test with the same id.
+                  variant: ${{ matrix.compat && format('compat-{0}', matrix.clickhouse-server-image) || matrix.person-on-events && (matrix.new-events-schema && 'poe-off-events-json' || 'poe-off') || matrix.new-events-schema && 'events-json' || '' }}
+                  cli-version: '0.17.0'
+                  use-cache: false
+                  quarantine: true
+                  previous-step-outcome: ${{ steps.run-core-tests.outcome }}
+                  token: ${{ secrets.TRUNK_API_TOKEN }}
+
+            - name: Quarantine gate (Temporal)
+              id: quarantine_gate_temporal
+              continue-on-error: true
+              if: ${{ !cancelled() && matrix.segment == 'Temporal' && 'true' == 'true' && env.RUNS_ON_INTERNAL_PR == 'true' && github.repository == 'PostHog/posthog' && github.actor != 'dependabot[bot]' && vars.TRUNK_UPLOAD_ENABLED == 'true' }}
+              uses: trunk-io/analytics-uploader@9886de74a788c450c793109577a4d97bfb3e799f # v2.1.8
+              with:
+                  junit-paths: junit-temporal.xml,junit-temporal-retry-failures.xml
+                  org-slug: posthog-inc
+                  test-collection-id: smyQjxZ3 # backend-temporal
+                  # A native-JSON row uploads under its own variant, so a failure in that mode
+                  # does not read as a flake of the legacy test with the same id.
+                  variant: ${{ matrix.new-events-schema && 'events-json' || '' }}
+                  cli-version: '0.17.0'
+                  use-cache: false
+                  quarantine: true
+                  previous-step-outcome: ${{ steps.run-temporal-tests.outcome }}
+                  token: ${{ secrets.TRUNK_API_TOKEN }}
+
+            # Trunk quarantines a test, not a failure, so the gate also masks a change that breaks a quarantined test.
+            # The rerun gives each failed test three more attempts. A test that fails all three is a real break, and the verdict step below then reds the shard.
+            # The failed node ids come from the JUnit report that the gate uploaded. A failed test step whose report lists no failed test means that setup or the run itself broke, so the rerun fails.
+            # The rerun keeps the test step's environment and pytest flags. It drops sharding, coverage and --store-durations, and writes its JUnit under RUNNER_TEMP, so it changes no file that the steps above uploaded.
+            - name: Rerun failures the quarantine masked
+              id: quarantine_rerun
+              continue-on-error: true
+              if: ${{ !cancelled() && vars.TRUNK_QUARANTINE_ENABLED == 'true' && ((steps.run-core-tests.outcome == 'failure' && steps.quarantine_gate_core.outcome == 'success') || (steps.run-temporal-tests.outcome == 'failure' && steps.quarantine_gate_temporal.outcome == 'success')) }}
+              timeout-minutes: 15
+              shell: 'signal-fanout bash --noprofile --norc -eo pipefail {0}'
+              env:
+                  SEGMENT: ${{ matrix.segment }}
+                  CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA: ${{ matrix.new-events-schema && 'true' || 'false' }}
+                  BATCH_EXPORTS_NEW_EVENTS_TABLE_ROLLOUT_PERCENTAGE: ${{ matrix.new-events-schema && '100' || '0' }}
+                  CORE_PERSON_ON_EVENTS_V2_ENABLED: ${{ !matrix.person-on-events && !matrix.compat && 'true' || 'false' }}
+                  TEMPORAL_MODAL_TOKEN_ID: ${{ matrix.segment == 'Temporal' && 'false' == 'true' && secrets.MODAL_TOKEN_ID || '' }}
+                  TEMPORAL_MODAL_TOKEN_SECRET: ${{ matrix.segment == 'Temporal' && 'false' == 'true' && secrets.MODAL_TOKEN_SECRET || '' }}
+              run: |
+                  unset GITHUB_TOKEN # reserved var injected by Depot CI; can't override via env: (see workflow env note)
+                  # Each segment's test step sets different variables, so export only the ones that segment's step sets.
+                  if [[ "$SEGMENT" == "Core" ]]; then
+                      report=junit-core.xml
+                      export PERSON_ON_EVENTS_V2_ENABLED="$CORE_PERSON_ON_EVENTS_V2_ENABLED"
+                      if [[ "$PERSON_ON_EVENTS_V2_ENABLED" == "true" ]] && ! grep -qF "marker: person-on-events-default" .depot/workflows/ci-backend.yml; then
+                          export PERSON_ON_EVENTS_V2_ENABLED=false
+                      fi
+                  else
+                      report=junit-temporal.xml
+                      export AWS_S3_ALLOW_UNSAFE_RENAME=true
+                      export MODAL_TOKEN_ID="$TEMPORAL_MODAL_TOKEN_ID"
+                      export MODAL_TOKEN_SECRET="$TEMPORAL_MODAL_TOKEN_SECRET"
+                  fi
+                  unset TEMPORAL_MODAL_TOKEN_ID TEMPORAL_MODAL_TOKEN_SECRET
+                  rerun_dir="$RUNNER_TEMP/quarantine-rerun"
+                  mkdir -p "$rerun_dir"
+                  if ! python .github/scripts/junit_node_ids.py failed "$report" > "$rerun_dir/failed.txt"; then
+                      echo "::error::Could not read the failed tests from $report, so the masked failures cannot be rerun."
+                      exit 1
+                  fi
+                  mapfile -t failed < "$rerun_dir/failed.txt"
+                  if [ "${#failed[@]}" -eq 0 ]; then
+                      echo "::error::The $SEGMENT tests failed but $report lists no failed test. A setup failure, a crash, or an interrupted run is the likely cause."
+                      exit 1
+                  fi
+                  echo "Rerunning ${#failed[@]} masked failure(s), three attempts each:"
+                  printf '  %s\n' "${failed[@]}"
+                  set +e
+                  # shellcheck disable=SC2086
+                  pytest -v --tb=short --reuse-db -o junit_duration_report=call "${failed[@]}" \
+                      --force-reruns 2 --reruns-delay 1 -r fEsxXR \
+                      --junitxml="$rerun_dir/junit.xml" \
+                      $PYTEST_ARGS
+                  rerun_exit=$?
+                  set -e
+                  if [ "$rerun_exit" -ne 0 ]; then
+                      echo "::error::The rerun of the failures the quarantine masked did not pass, so the shard treats them as a real break. The rerun output above shows which test or setup step failed."
+                      exit 1
+                  fi
+                  if ! python .github/scripts/junit_node_ids.py unpassed --expected "$rerun_dir/failed.txt" "$rerun_dir/junit.xml"; then
+                      echo "::error::The rerun did not pass the masked failures listed above. A test that skips or never runs does not clear its failure."
+                      exit 1
+                  fi
+
+            # Verdict: red a real failure the gate didn't clear as a quarantined flake, or a masked failure
+            # that the rerun did not clear. != 'success' also covers a skipped gate and a rerun that timed out.
+            # A test run stopped at TEST_RUN_TIMEOUT always reds the shard, because the rerun covers only failed tests and not the ones that never ran.
+            - name: Fail on test failure
+              id: test_verdict
+              if: ${{ !cancelled() && (steps.run-core-tests.outputs.timed_out == 'true' || steps.run-temporal-tests.outputs.timed_out == 'true' || (steps.run-core-tests.outcome == 'failure' && (vars.TRUNK_QUARANTINE_ENABLED != 'true' || steps.quarantine_gate_core.outcome != 'success' || steps.quarantine_rerun.outcome != 'success')) || (steps.run-temporal-tests.outcome == 'failure' && (vars.TRUNK_QUARANTINE_ENABLED != 'true' || steps.quarantine_gate_temporal.outcome != 'success' || steps.quarantine_rerun.outcome != 'success'))) }}
+              shell: bash
+              run: exit 1
+
+    turbo-tests:
+        needs: ["prime-schema-cache"]
+        if: ${{ !cancelled() }}
+        runs-on: luxor-ubuntu-medium-4c-8g
+        timeout-minutes: 45
+        name: Product tests (${{ matrix.group }}, events schema ${{ matrix.new-events-schema && 'json' || 'legacy' }})
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - {"group": "aeo, mcp-analytics, data-catalog, product-tours", "legs_json": "[{\"filters\": \"--filter=@posthog/products-aeo --filter=@posthog/products-mcp-analytics --filter=@posthog/products-data-catalog --filter=@posthog/products-product-tours\", \"pytest_args\": \"\"}]", "new-events-schema": false, "filters": "--filter=@posthog/products-aeo --filter=@posthog/products-mcp-analytics --filter=@posthog/products-data-catalog --filter=@posthog/products-product-tours", "pytest_args": ""}
+        steps:
+            - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+            - name: Bench probe (runner shape)
+              shell: bash
+              run: |
+                  echo "runner: $LUXOR_BENCH_RUNNER"; nproc; free -g; df -h / | tail -1
+                  docker info 2>/dev/null | grep -iA3 'registry mirrors' || echo "no registry mirrors"
+            - name: Restore published test durations
+              shell: bash
+              run: tar -xzf .luxor/bench/test-durations.tar.gz && ls -la .test_durations*
+            # Start Docker early (before dependency installs) so containers can pull
+            # images and initialize while we install deps. This matches the pattern
+            # used by core-tests/django and makes the later wait step negligible.
+            - name: Clean up data directories
+              run: |
+                  [ -d "data" ] && docker run --rm -v "$(pwd)/data:/data" alpine sh -c "rm -rf /data/seaweedfs /data/minio" || true
+              continue-on-error: true
+            - name: Log in to Docker Hub
+              if: ${{ vars.DOCKERHUB_USER != '' && secrets.DOCKERHUB_TOKEN != '' }}
+              continue-on-error: true
+              uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+              with:
+                  username: ${{ vars.DOCKERHUB_USER }}
+                  password: ${{ secrets.DOCKERHUB_TOKEN }}
+            - name: Start services
+              env:
+                  COMPOSE_FILE: docker-compose.dev.yml:docker-compose.profiles.yml
+                  COMPOSE_PROFILES: temporal,azure
+                  CLICKHOUSE_SERVER_IMAGE: ${{ 'ghcr.io/posthog/clickhouse-posthog:26.9.5.2-posthog-c73aad4ad67d' }}
+              run: |
+                  cp posthog/user_scripts/latest_user_defined_function.xml docker/clickhouse/user_defined_function.xml
+                  nohup bin/ci-wait-for-docker launch --background --down \
+                    db redis7 clickhouse zookeeper kafka objectstorage \
+                    temporal elasticsearch objectstorage-azure </dev/null >"${RUNNER_TEMP:-/tmp}/compose-launch.log" 2>&1
+            # Dedicated app: this product matrix alone is ~half the offloadable
+            # setup-action volume, enough to threaten any shared 15k/hr bucket.
+            - name: Set up pnpm and Node
+              uses: ./.depot/actions/setup-pnpm
+              with:
+                  token: ${{ steps.setup-gh-token.outputs.token || github.token }}
+            - name: Set up Python
+              uses: ./.depot/actions/setup-python-cached
+              with:
+                  python-version: 3.14.10
+                  token: ${{ steps.setup-gh-token.outputs.token || github.token }}
+            # Needs pnpm from the step above.
+            - name: Install turbo
+              uses: ./.depot/actions/setup-turbo
+
+            - name: Install uv
+              id: setup-uv
+              uses: ./.depot/actions/setup-uv
+            - name: Install SAML dependencies
+              if: steps.setup-uv.outputs.cache-hit != 'true'
+              run: sudo rm -f /etc/apt/sources.list.d/*twingate* && sudo apt-get update && sudo apt-get install -y libxml2-dev libxmlsec1-dev libxmlsec1-openssl
+            - name: Install sqlx-cli
+              uses: ./.depot/actions/setup-sqlx-cli
+            - name: Install Python dependencies
+              timeout-minutes: 5
+              run: UV_PROJECT_ENVIRONMENT=$pythonLocation timeout --kill-after=10s "$PY_DEPS_SYNC_TIMEOUT" uv sync --frozen --dev
+            - name: Add service hostnames to /etc/hosts
+              run: echo "127.0.0.1 db redis7 kafka clickhouse clickhouse-coordinator objectstorage temporal" | sudo tee -a /etc/hosts
+            - name: Set up needed files
+              run: |
+                  mkdir -p frontend/dist
+                  touch frontend/dist/index.html frontend/dist/layout.html frontend/dist/exporter.html
+                  ./bin/download-mmdb
+            - name: Wait for Docker services
+              env:
+                  COMPOSE_FILE: docker-compose.dev.yml:docker-compose.profiles.yml
+                  COMPOSE_PROFILES: temporal,azure
+                  CLICKHOUSE_SERVER_IMAGE: ${{ 'ghcr.io/posthog/clickhouse-posthog:26.9.5.2-posthog-c73aad4ad67d' }}
+              # objectstorage answers InvalidAccessKeyId until its bootstrap registers identities.
+              run: |
+                  status=0
+                  bin/ci-wait-for-docker wait objectstorage || status=$?
+                  echo "::group::Docker launch log and container timeline"
+                  cat "${RUNNER_TEMP:-/tmp}/compose-launch.log" 2>/dev/null || true
+                  docker ps -a -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
+                    | xargs -r docker inspect --format '{{.State.StartedAt}} {{.Name}} created={{.Created}}{{if .State.Health}} health={{.State.Health.Status}}{{end}}' \
+                    | sort || true
+                  echo "::endgroup::"
+                  exit "$status"
+            - name: Restore schema cache from master
+              if: ${{ true }}
+              timeout-minutes: 4
+              continue-on-error: true
+              uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+              with:
+                  path: schema.sql.gz
+                  # Prefer the shared content key; fall back to the exact base SHA key,
+                  # then to the dumps of older migration sets in the base's history. Right
+                  # after a migration lands on master both exact keys miss until ci-backend
+                  # re-dumps, and pytest's keepdb migrate tops an older dump up in seconds,
+                  # far faster than a from-scratch migrate.
+                  key: ${{ 'posthog-schema-mig-luxorbench' || 'posthog-schema-master-luxorbench' || format('posthog-schema-run-{0}', github.run_id) }}
+                  restore-keys: |
+                      ${{ 'posthog-schema-master-luxorbench' }}
+                      ${{ '' }}
+            - name: Prime test_posthog from cached schema
+              # Treat cache problems as misses; the migrate step below rebuilds the DB
+              # whenever this one reports restored=false.
+              id: prime-schema
+              if: ${{ true }}
+              run: |
+                  echo "restored=false" >> "$GITHUB_OUTPUT"
+                  if [ ! -f schema.sql.gz ]; then
+                      echo "::notice::Schema cache miss; the migrate step will build test_posthog"
+                      exit 0
+                  fi
+                  mkdir -p .postgres-backups
+                  mv schema.sql.gz .postgres-backups/schema-latest.sql.gz
+                  if ./bin/hogli db:restore-test-db; then
+                      echo "restored=true" >> "$GITHUB_OUTPUT"
+                  else
+                      echo "::warning::Schema restore failed (stale/incompatible cached dump?); the migrate step will build test_posthog"
+                  fi
+            - name: Migrate test_posthog from scratch
+              # Any run without a restored schema cache (dispatches, cache misses)
+              # replays the full migration chain here, in a process that exits
+              # before tests: the executor's memory high-water stays resident in
+              # whichever process runs it, and pytest must not carry it through the
+              # test phase. pytest --reuse-db adopts the DB like the PR prime above;
+              # any failure falls back to the in-pytest migrate.
+              if: ${{ steps.prime-schema.outputs.restored != 'true' }}
+              env:
+                  DATABASE_URL: postgres://posthog:posthog@localhost:5432/test_posthog
+              run: |
+                  admin_psql() { docker compose -f docker-compose.dev.yml exec -T db psql -U posthog postgres "$@"; }
+                  if ! admin_psql -c "DROP DATABASE IF EXISTS test_posthog;" -c "CREATE DATABASE test_posthog;"; then
+                      echo "::warning::Could not recreate test_posthog; pytest --reuse-db will run the full migrate itself"
+                      exit 0
+                  fi
+                  if ! python manage.py migrate; then
+                      echo "::warning::Out-of-process migrate failed; pytest --reuse-db will run the full migrate itself"
+                      admin_psql -c "DROP DATABASE IF EXISTS test_posthog;" || true
+                  fi
+            - name: Register Temporal search attributes
+              timeout-minutes: 10
+              run: |
+                  bin/wait-for-docker temporal
+                  PYTHONFAULTHANDLER=1 timeout --signal=ABRT --kill-after=30s 3m python manage.py register_temporal_search_attributes
+            - name: Restore test durations from cache
+              timeout-minutes: 2
+              continue-on-error: true
+              uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+              with:
+                  path: .test_durations
+                  key: posthog-test-durations-${{ github.run_id }}
+                  restore-keys: |
+                      posthog-test-durations-
+            - name: Fall back to the last published durations
+              # .test_durations is not in the repo. The timing workflow refreshes the
+              # cache several times a day and publishes the same files as an artifact
+              # of its own runs. On a cache miss (retention lapsed, timing workflow
+              # down for two weeks) take the newest artifact; if that is gone too,
+              # pytest-split splits by count and turbo-discover sizes from file counts
+              # until the next timing run.
+              if: ${{ hashFiles('.test_durations') == '' }}
+              continue-on-error: true
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci-backend-update-test-timing.yml \
+                      --branch master --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+                  if [ -z "$run_id" ]; then
+                      echo "::warning::No successful timing run to fall back to, sharding without durations"
+                      exit 0
+                  fi
+                  gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name test-durations --dir . \
+                      || echo "::warning::Timing artifact of run $run_id unavailable, sharding without durations"
+            - name: Download the run's sharding plan snapshot
+              # Same pinning as the Django job; falls back to the floating cache.
+              id: pinned-plan
+              continue-on-error: true
+              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              with:
+                  name: test-durations-plan
+                  path: /tmp/test-durations-plan
+
+            - name: Apply the pinned sharding plan
+              if: ${{ steps.pinned-plan.outcome == 'success' }}
+              shell: bash
+              run: |
+                  if [ ! -f /tmp/test-durations-plan/.test_durations ]; then
+                      echo "::warning::Sharding-plan snapshot is incomplete, keeping the floating cache restore"
+                      exit 0
+                  fi
+                  cp /tmp/test-durations-plan/.test_durations .test_durations
+                  echo "Sharding plan pinned to this run's snapshot"
+
+            - name: Warn when a re-run reshards unpinned
+              if: ${{ github.run_attempt != '1' && steps.pinned-plan.outcome != 'success' }}
+              shell: bash
+              run: echo "::warning::Sharding-plan snapshot unavailable, this re-run reshards from the floating timing cache and may not re-execute tests that failed in earlier attempts"
+
+            - name: Restore Temporal test servers
+              uses: ./.depot/actions/temporal-test-servers
+
+            - name: Run product tests
+              continue-on-error: true
+              id: run-product-tests
+              timeout-minutes: 20
+              # --force: discover already decided this product needs testing, skip turbo cache
+              # --log-order=stream: stream pytest output live instead of buffering until completion
+              # legs: one turbo invocation per entry, each with its own pytest-split flags
+              # (e.g. "-- --splits 3 --group 1"). A job holds several legs when a split
+              # product's last shard had budget left over for whole small products, and
+              # pytest-split flags must not leak from that shard onto its job-mates.
+              env:
+                  PRODUCT_LEGS: ${{ matrix.legs_json }}
+                  LEGACY_FILTERS: ${{ matrix.filters }}
+                  LEGACY_PYTEST_ARGS: ${{ matrix.pytest_args }}
+                  CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA: ${{ matrix.new-events-schema && 'true' || 'false' }}
+                  BATCH_EXPORTS_NEW_EVENTS_TABLE_ROLLOUT_PERCENTAGE: ${{ matrix.new-events-schema && '100' || '0' }}
+                  # Person-on-events v2 reads are the production default for every project
+                  # created since 2024-06-14, so product tests run with the mode on, as the
+                  # Core Django rows do. Without it a product query runner is only ever
+                  # tested in the legacy joined mode, and its snapshots record SQL that no
+                  # recent project executes. Tests that need the legacy mode pin it
+                  # themselves with override_settings.
+                  # marker: product-poe-default. The run block keeps legacy mode if the
+                  # checked-out workflow lacks this marker and its matching snapshots.
+                  PERSON_ON_EVENTS_V2_ENABLED: 'true'
+                  # products/tasks/backend/temporal moved here from the Django Temporal
+                  # segment, and its conftest and workflows talk to Modal. Injected only
+                  # when that directory changed, matching the gate the Django job used.
+                  MODAL_TOKEN_ID: ${{ 'false' == 'true' && secrets.MODAL_TOKEN_ID || '' }}
+                  MODAL_TOKEN_SECRET: ${{ 'false' == 'true' && secrets.MODAL_TOKEN_SECRET || '' }}
+                  AWS_S3_ALLOW_UNSAFE_RENAME: 'true'
+                  # --reuse-db: keep the test database between sequential product runs to avoid
+                  # ClickHouse drop/create race conditions with ReplicatedMergeTree ZK metadata.
+                  # --durations-path: turbo runs products from products/<name>/, so pytest-split
+                  # needs an explicit path back to the repo-root durations file for balanced sharding.
+                  PYTEST_ADDOPTS: >-
+                      --reuse-db
+                      --durations-path ../../.test_durations
+                      ${{ env.IS_MASTER == 'true' && '--store-durations' || '' }}
+                      --junitxml=junit-product.xml
+                      ${{ 'update' == 'update' && '--snapshot-update --snapshot-warn-unused' || '' }}
+                      ${{ github.event_name == 'pull_request' && '--cov=backend --cov-report=' || '' }}
+                  # turbo runs each product's backend:test with the product dir as CWD, so --cov=backend
+                  # scopes coverage to that product and saves its data to products/<name>/.coverage. This works
+                  # for bin-packed buckets (each product writes its own file) and split products, whose data
+                  # the report job combines.
+                  # sysmon: Python 3.12+'s low-overhead coverage backend, ~a few % vs ~20% for the C tracer.
+                  COVERAGE_CORE: sysmon
+              shell: bash
+              run: |
+                  set +e
+                  # Enable retries only when the checkout includes retry diagnostics.
+                  if grep -qF '"posthog.runner_name"' posthog/conftest.py; then
+                      export PYTEST_ADDOPTS="$PYTEST_ADDOPTS --force-reruns 1 --reruns-delay 1 -r fEsxXR"
+                  fi
+                  overall=0
+                  # A checkout without the matching snapshots must use legacy mode.
+                  if [[ "$PERSON_ON_EVENTS_V2_ENABLED" == "true" ]] && ! grep -qF "marker: product-poe-default" .depot/workflows/ci-backend.yml; then
+                      echo "::notice::Checked-out revision predates the person-on-events default, running product tests in legacy mode"
+                      export PERSON_ON_EVENTS_V2_ENABLED=false
+                  fi
+                  # Accept a selector that returns the older flat matrix shape.
+                  if [ -z "$PRODUCT_LEGS" ] || [ "$PRODUCT_LEGS" = "null" ]; then
+                      PRODUCT_LEGS=$(jq -cn --arg f "$LEGACY_FILTERS" --arg a "$LEGACY_PYTEST_ARGS" \
+                          '[{filters: $f, pytest_args: $a}]')
+                      echo "Matrix entry carries no legs; running the legacy single invocation"
+                  fi
+                  leg_count=$(jq 'length' <<< "$PRODUCT_LEGS")
+                  # Neither shape present means the job would pass having run no tests, and
+                  # the rollup gate only reads this step's outcome. Fail loudly instead.
+                  if [ -z "$leg_count" ] || [ "$leg_count" -lt 1 ]; then
+                      echo "::error::No test legs in this matrix entry; refusing to pass without running tests"
+                      exit 1
+                  fi
+                  deadline=$((SECONDS + ${TEST_RUN_TIMEOUT%s}))
+                  for ((leg_index = 0; leg_index < leg_count; leg_index++)); do
+                      leg_filters=$(jq -r ".[$leg_index].filters" <<< "$PRODUCT_LEGS")
+                      leg_args=$(jq -r ".[$leg_index].pytest_args" <<< "$PRODUCT_LEGS")
+                      remaining=$((deadline - SECONDS))
+                      if [ "$remaining" -le 0 ]; then
+                          echo "::error::The product tests ran longer than $TEST_RUN_TIMEOUT, so the remaining legs did not run"
+                          overall=124
+                          break
+                      fi
+                      echo "::group::turbo backend:test $leg_filters $leg_args"
+                      # Word splitting is intended here: both variables carry several flags.
+                      # shellcheck disable=SC2086
+                      timeout --signal=INT --kill-after=30s "${remaining}s" turbo run backend:test $leg_filters --concurrency=1 --output-logs=full --force --log-order=stream $leg_args
+                      exit_code=$?
+                      echo "::endgroup::"
+                      if [ $exit_code -eq 124 ] || { [ $exit_code -eq 137 ] && [ "$SECONDS" -ge "$deadline" ]; }; then
+                          echo "::error::The product tests ran longer than $TEST_RUN_TIMEOUT and were stopped"
+                          overall=124
+                          break
+                      elif [ $exit_code -eq 5 ]; then
+                          echo "No tests collected for this leg, this is expected when splitting tests"
+                      elif [ $exit_code -ne 0 ]; then
+                          overall=$exit_code
+                      fi
+                  done
+                  if [ "$overall" -eq 124 ]; then
+                      echo "timed_out=true" >> "$GITHUB_OUTPUT"
+                  fi
+                  set -e
+                  exit $overall
+
+            - name: Prepare product JUnit for Trunk
+              id: prepare_product_junit
+              if: ${{ always() }}
+              shell: bash
+              env:
+                  PRODUCT_FILTERS: ${{ matrix.filters }}
+              run: |
+                  bash .github/scripts/prepare-product-junit-for-trunk.sh \
+                      trunk-junit \
+                      "$PRODUCT_FILTERS"
+
+            - name: Download the run's Trunk ownership map
+              continue-on-error: true
+              if: ${{ !cancelled() && env.RUNS_ON_INTERNAL_PR == 'true' && github.repository == 'PostHog/posthog' && github.actor != 'dependabot[bot]' && vars.TRUNK_UPLOAD_ENABLED == 'true' }}
+              uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+              with:
+                  name: trunk-ownership-map
+                  path: ${{ runner.temp }}/trunk-codeowners
+
+            - name: Quarantine gate
+              id: quarantine_gate
+              continue-on-error: true
+              if: ${{ !cancelled() && env.RUNS_ON_INTERNAL_PR == 'true' && github.repository == 'PostHog/posthog' && github.actor != 'dependabot[bot]' && vars.TRUNK_UPLOAD_ENABLED == 'true' }}
+              uses: ./.github/actions/trunk-quarantine-gate
+              with:
+                  junit-paths: trunk-junit/junit-product-*.xml
+                  test-collection-id: C0LrorjW # backend-product
+                  # A native-JSON leg uploads under its own variant, so a failure in that mode
+                  # does not read as a flake of the legacy test with the same id.
+                  variant: ${{ matrix.new-events-schema && 'events-json' || '' }}
+                  previous-step-outcome: ${{ steps.run-product-tests.outcome }}
+                  token: ${{ secrets.TRUNK_API_TOKEN }}
+
+            # Trunk quarantines a test, not a failure, so the gate also masks a change that breaks a quarantined test.
+            # The rerun gives each failed test three more attempts. A test that fails all three is a real break, and the verdict step below then reds the shard.
+            # The failed node ids come from each product's JUnit report. A failed test step whose reports list no failed test means that setup or the run itself broke, so the rerun fails.
+            # Turbo passes pytest only the variables that turbo.json declares, so the rerun goes through turbo to keep the test step's environment and working directory.
+            # The package script names whole directories, so --lf with a cache seeded from the failed ids narrows the run to those tests.
+            # The rerun drops sharding, coverage and --store-durations, and writes its JUnit under RUNNER_TEMP, so it changes no file that the steps below upload.
+            - name: Rerun failures the quarantine masked
+              id: quarantine_rerun
+              continue-on-error: true
+              if: ${{ !cancelled() && steps.run-product-tests.outcome == 'failure' && vars.TRUNK_QUARANTINE_ENABLED == 'true' && steps.quarantine_gate.outcome == 'success' }}
+              timeout-minutes: 15
+              env:
+                  CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA: ${{ matrix.new-events-schema && 'true' || 'false' }}
+                  BATCH_EXPORTS_NEW_EVENTS_TABLE_ROLLOUT_PERCENTAGE: ${{ matrix.new-events-schema && '100' || '0' }}
+                  PERSON_ON_EVENTS_V2_ENABLED: 'true'
+                  MODAL_TOKEN_ID: ${{ 'false' == 'true' && secrets.MODAL_TOKEN_ID || '' }}
+                  MODAL_TOKEN_SECRET: ${{ 'false' == 'true' && secrets.MODAL_TOKEN_SECRET || '' }}
+                  AWS_S3_ALLOW_UNSAFE_RENAME: 'true'
+                  # --snapshot-warn-unused keeps the snapshots of the tests that --lf deselects from failing the rerun as unused.
+                  SNAPSHOT_ARGS: ${{ 'update' == 'update' && '--snapshot-update --snapshot-warn-unused' || '--snapshot-warn-unused' }}
+              shell: bash
+              run: |
+                  if [[ "$PERSON_ON_EVENTS_V2_ENABLED" == "true" ]] && ! grep -qF "marker: product-poe-default" .depot/workflows/ci-backend.yml; then
+                      export PERSON_ON_EVENTS_V2_ENABLED=false
+                  fi
+                  rerun_dir="$RUNNER_TEMP/quarantine-rerun"
+                  cache_dir="$rerun_dir/pytest-cache"
+                  mkdir -p "$cache_dir/v/cache"
+                  : > "$rerun_dir/failed.txt"
+                  product_dirs=()
+                  for report in products/*/junit-product.xml; do
+                      [ -f "$report" ] || continue
+                      if ! python .github/scripts/junit_node_ids.py failed "$report" > "$rerun_dir/product-failed.txt"; then
+                          echo "::error::Could not read the failed tests from $report, so the masked failures cannot be rerun."
+                          exit 1
+                      fi
+                      if [ -s "$rerun_dir/product-failed.txt" ]; then
+                          product_dirs+=("$(dirname "$report")")
+                          cat "$rerun_dir/product-failed.txt" >> "$rerun_dir/failed.txt"
+                      fi
+                  done
+                  if [ "${#product_dirs[@]}" -eq 0 ]; then
+                      echo "::error::The product tests failed but no products/*/junit-product.xml lists a failed test. A setup failure, a crash, or an interrupted run is the likely cause."
+                      exit 1
+                  fi
+                  echo "Rerunning $(wc -l < "$rerun_dir/failed.txt") masked failure(s), three attempts each:"
+                  sed 's/^/  /' "$rerun_dir/failed.txt"
+                  jq -Rn '[inputs | {key: ., value: true}] | from_entries' "$rerun_dir/failed.txt" > "$cache_dir/v/cache/lastfailed"
+                  rerun_failed=0
+                  rerun_reports=()
+                  for product_dir in "${product_dirs[@]}"; do
+                      package=$(jq -r .name "$product_dir/package.json")
+                      rerun_report="$rerun_dir/junit-$(basename "$product_dir").xml"
+                      rerun_reports+=("$rerun_report")
+                      export PYTEST_ADDOPTS="--reuse-db --lf -o cache_dir=$cache_dir --force-reruns 2 --reruns-delay 1 -r fEsxXR --junitxml=$rerun_report $SNAPSHOT_ARGS"
+                      echo "::group::turbo backend:test --filter=$package"
+                      if ! turbo run backend:test --filter="$package" --concurrency=1 --output-logs=full --force --log-order=stream; then
+                          rerun_failed=1
+                      fi
+                      echo "::endgroup::"
+                  done
+                  if [ "$rerun_failed" -ne 0 ]; then
+                      echo "::error::The rerun of the failures the quarantine masked did not pass, so the shard treats them as a real break. The rerun output above shows which test or setup step failed."
+                      exit 1
+                  fi
+                  # A package script that accepts pytest's exit code 5 passes when --lf selects nothing, and a test that skips exits 0, so check that every masked failure passed.
+                  if ! python .github/scripts/junit_node_ids.py unpassed --expected "$rerun_dir/failed.txt" "${rerun_reports[@]}"; then
+                      echo "::error::The rerun did not pass the masked failures listed above. A test that skips or never runs does not clear its failure."
+                      exit 1
+                  fi
+
+            # Verdict: red a real failure the gate didn't clear as a quarantined flake, or a masked failure
+            # that the rerun did not clear. != 'success' also covers a skipped gate and a rerun that timed out.
+            # A test run stopped at TEST_RUN_TIMEOUT always reds the shard, because the rerun covers only failed tests and not the ones that never ran.
+            - name: Fail on test failure
+              id: test_verdict
+              if: ${{ !cancelled() && (steps.prepare_product_junit.outcome == 'failure' || steps.run-product-tests.outputs.timed_out == 'true' || (steps.run-product-tests.outcome == 'failure' && (vars.TRUNK_QUARANTINE_ENABLED != 'true' || steps.quarantine_gate.outcome != 'success' || steps.quarantine_rerun.outcome != 'success'))) }}
+              shell: bash
+              run: exit 1
+
+            - name: Stage product JUnit
+              if: ${{ always() }}
+              shell: bash
+              run: |
+                  mkdir -p junit-staging
+                  for f in products/*/junit-product.xml; do
+                      [ -f "$f" ] || continue
+                      cp "$f" "junit-staging/junit-product-$(basename "$(dirname "$f")").xml"
+                  done
+
+            - name: Upload product test results
+              continue-on-error: true
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              if: ${{ always() }}
+              with:
+                  name: product-junit-results-${{ strategy.job-index }}
+                  path: junit-staging/junit-product-*.xml
+                  if-no-files-found: ignore
+                  overwrite: true # artifacts are immutable per run; re-run shards would 409 otherwise
+
+            - name: Upload timing data
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              # Only the legacy-schema variant uploads durations — both schema variants run the
+              # same test IDs, and two artifacts for the same tests would race in the merge.
+              # A job whose products have no backend tests writes no JUnit, so it has no fresh
+              # timings either. Its artifact would hold only the restored map, and the timing
+              # refresh then rejects the whole Products slice because the timing and JUnit shard
+              # sets differ.
+              if: ${{ env.IS_MASTER == 'true' && !matrix.new-events-schema && hashFiles('junit-staging/junit-product-*.xml') != '' }}
+              with:
+                  name: timing_data-Products-${{ strategy.job-index }}
+                  path: .test_durations
+                  include-hidden-files: true
+                  retention-days: 2
+
+            - name: Stage product coverage
+              # Rename each products/<name>/.coverage to <name>.coverage so the product name
+              # survives upload-artifact's least-common-ancestor path collapse.
+              if: ${{ always() && github.event_name == 'pull_request' }}
+              shell: bash
+              run: |
+                  mkdir -p cov-staging
+                  for f in products/*/.coverage; do
+                      [ -f "$f" ] || continue
+                      product=$(basename "$(dirname "$f")")
+                      cp "$f" "cov-staging/${product}.coverage"
+                  done
+
+            - name: Upload product coverage
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              # always(): a failing test shard still has partial coverage worth reporting.
+              if: ${{ always() && github.event_name == 'pull_request' }}
+              with:
+                  name: coverage-products-${{ strategy.job-index }}
+                  path: cov-staging/*.coverage
+                  if-no-files-found: ignore
+                  retention-days: 2
+                  overwrite: true # artifacts are immutable per run; re-run shards would 409 otherwise
+
+            - name: Verify new snapshots for flakiness
+              if: ${{ always() && 'update' == 'update' && github.event.pull_request.head.repo.full_name == 'PostHog/posthog' }}
+              shell: bash
+              # The reruns must write the same schema mode's snapshot file as the main
+              # run, or the new-schema file removed before each rerun never comes back.
+              env:
+                  CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA: ${{ matrix.new-events-schema && 'true' || 'false' }}
+              run: |
+                  .github/scripts/verify-new-snapshots.sh
+
+            - name: Generate snapshot patch
+              if: ${{ always() && 'update' == 'update' && github.event.pull_request.head.repo.full_name == 'PostHog/posthog' }}
+              shell: bash
+              env:
+                  NEW_EVENTS_SCHEMA: ${{ matrix.new-events-schema && 'true' || 'false' }}
+              run: |
+                  mkdir -p /tmp/patches
+                  git add -N '*.ambr' || true
+                  # Same leg scoping as the django job: a leg may only ship its own
+                  # schema mode's snapshot files (see the comment there).
+                  if [[ "$NEW_EVENTS_SCHEMA" == "true" ]]; then
+                    ambr_pathspec=('*.new_events_schema.ambr')
+                  else
+                    ambr_pathspec=('*.ambr' ':(exclude)*.new_events_schema.ambr')
+                  fi
+                  if ! git diff --quiet -- "${ambr_pathspec[@]}" 2>/dev/null; then
+                    git diff --binary --full-index -- "${ambr_pathspec[@]}" > /tmp/patches/backend-Products-${{ strategy.job-index }}.patch
+                    echo "Generated patch with $(wc -l < /tmp/patches/backend-Products-${{ strategy.job-index }}.patch) lines"
+                  else
+                    echo "No snapshot changes to patch"
+                  fi
+
+            - name: Upload snapshot patch
+              if: ${{ always() && 'update' == 'update' && github.event.pull_request.head.repo.full_name == 'PostHog/posthog' }}
+              uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+              with:
+                  name: snapshot-patch-Products-${{ strategy.job-index }}
+                  path: /tmp/patches/
+                  if-no-files-found: ignore
+                  retention-days: 1
