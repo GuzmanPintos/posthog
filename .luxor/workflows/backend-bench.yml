@@ -272,7 +272,7 @@ jobs:
                   sudo rm -f /etc/apt/sources.list.d/*twingate* && sudo apt-get update && sudo apt-get install libxml2-dev libxmlsec1-dev libxmlsec1-openssl
             - name: Install sqlx-cli
               if: ${{ 'true' == 'true' }}
-              uses: ./.depot/actions/setup-sqlx-cli
+              uses: ./.github/actions/setup-sqlx-cli
             - name: Determine if hogql-parser has changed compared to upstream master
               shell: bash
               id: hogql-parser-diff
@@ -482,7 +482,7 @@ jobs:
                       posthog-segment-durations-
             - name: Restore Temporal test servers
               id: temporal-test-servers
-              uses: ./.depot/actions/temporal-test-servers
+              uses: ./.github/actions/temporal-test-servers
             # Tests
             - name: Set snapshot update flags
               if: ${{ 'true' == 'true' && ('update' == 'update' || matrix.person-on-events) }}
@@ -1141,26 +1141,26 @@ jobs:
             # Dedicated app: this product matrix alone is ~half the offloadable
             # setup-action volume, enough to threaten any shared 15k/hr bucket.
             - name: Set up pnpm and Node
-              uses: ./.depot/actions/setup-pnpm
+              uses: ./.github/actions/setup-pnpm
               with:
                   token: ${{ steps.setup-gh-token.outputs.token || github.token }}
             - name: Set up Python
-              uses: ./.depot/actions/setup-python-cached
+              uses: ./.github/actions/setup-python-cached
               with:
                   python-version: 3.14.10
                   token: ${{ steps.setup-gh-token.outputs.token || github.token }}
             # Needs pnpm from the step above.
             - name: Install turbo
-              uses: ./.depot/actions/setup-turbo
+              uses: ./.github/actions/setup-turbo
 
             - name: Install uv
               id: setup-uv
-              uses: ./.depot/actions/setup-uv
+              uses: ./.github/actions/setup-uv
             - name: Install SAML dependencies
               if: steps.setup-uv.outputs.cache-hit != 'true'
               run: sudo rm -f /etc/apt/sources.list.d/*twingate* && sudo apt-get update && sudo apt-get install -y libxml2-dev libxmlsec1-dev libxmlsec1-openssl
             - name: Install sqlx-cli
-              uses: ./.depot/actions/setup-sqlx-cli
+              uses: ./.github/actions/setup-sqlx-cli
             - name: Install Python dependencies
               timeout-minutes: 5
               run: UV_PROJECT_ENVIRONMENT=$pythonLocation timeout --kill-after=10s "$PY_DEPS_SYNC_TIMEOUT" uv sync --frozen --dev
@@ -1301,7 +1301,7 @@ jobs:
               run: echo "::warning::Sharding-plan snapshot unavailable, this re-run reshards from the floating timing cache and may not re-execute tests that failed in earlier attempts"
 
             - name: Restore Temporal test servers
-              uses: ./.depot/actions/temporal-test-servers
+              uses: ./.github/actions/temporal-test-servers
 
             - name: Run product tests
               continue-on-error: true

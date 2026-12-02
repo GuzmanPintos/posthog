@@ -61,7 +61,6 @@ runs:
         - name: Restore Temporal test servers from cache
           id: restore
           if: steps.version.outputs.key != ''
-          timeout-minutes: 4
           continue-on-error: true
           uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
           with:

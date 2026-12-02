@@ -74,6 +74,8 @@ def pin(text: str) -> str:
     text = text.replace(
         "github.event_name == 'pull_request' || github.event_name == 'schedule'", "true"
     )
+    # .depot/actions mirror .github/actions with Depot-only step keys (timeout-minutes) that act's schema rejects.
+    text = text.replace("uses: ./.depot/actions/", "uses: ./.github/actions/")
     for k in sorted(CONSTANTS, key=len, reverse=True):
         text = text.replace(k, CONSTANTS[k])
     left = re.findall(r"needs\.(?!prime-schema-cache)[A-Za-z0-9_-]+\.[A-Za-z0-9_.]+", text)
