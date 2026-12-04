@@ -287,7 +287,7 @@ jobs:
               # defaults to true. See "The hourly master lane" in
               # .agents/skills/authoring-ci-workflows/SKILL.md for why a cron cannot
               # diff, and what breaks if this guard is dropped.
-              if: github.event_name != 'push' && github.event_name != 'schedule'
+              if: github.event_name != 'push' && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
               env:
                 PATHS_FILTER_REUSE_POSTHOG_TOKEN: ${{ secrets.POSTHOG_DEVEX_PROJECT_API_TOKEN }}
               with:
