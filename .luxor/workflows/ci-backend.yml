@@ -1482,7 +1482,7 @@ jobs:
                 echo "::endgroup::"
                 exit "$status"
             - name: Restore schema cache from master
-              if: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' }}
+              if: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
               timeout-minutes: 4
               continue-on-error: true
               uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -1497,11 +1497,12 @@ jobs:
                 restore-keys: |
                     ${{ needs.turbo-discover.outputs.schema_cache_key }}
                     ${{ needs.turbo-discover.outputs.schema_ancestor_keys }}
+                    posthog-schema-bench-${{ github.sha }}-
             - name: Prime test_posthog from cached schema
               # Treat cache problems as misses; the migrate step below rebuilds the DB
               # whenever this one reports restored=false.
               id: prime-schema
-              if: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' }}
+              if: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
               run: |
                 echo "restored=false" >> "$GITHUB_OUTPUT"
                 if [ ! -f schema.sql.gz ]; then
@@ -3068,7 +3069,7 @@ jobs:
                     exit 1
                 fi
             - name: Dump migrated schema
-              if: github.event_name == 'push'
+              if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
               run: |
                 set -e
                 set -o pipefail
@@ -3117,6 +3118,13 @@ jobs:
               with:
                 path: schema.sql.gz
                 key: ${{ steps.mig-schema-key.outputs.key }}
+            - name: Save bench schema cache
+              if: github.event_name == 'workflow_dispatch'
+              continue-on-error: true
+              uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+              with:
+                path: schema.sql.gz
+                key: posthog-schema-bench-${{ github.sha }}-${{ github.run_id }}
             - name: Check migrations
               # Skip migration safety check on master push (no migration_files from path filter)
               if: github.event_name != 'push'
@@ -3786,11 +3794,11 @@ jobs:
                 else
                     # Full run: auto-shard counts from turbo-discover (Amdahl's law on .test_durations).
                     # Falls back to hardcoded defaults if turbo-discover failed or data is missing.
-                    CORE_SHARDS=38
-                    CORE_POE_SHARDS=7
-                    TEMPORAL_SHARDS=7
-                    JSON_TARGETS_FULL_SHARDS=5
-                    if [ -n "$DJANGO_SHARDS_JSON" ] && echo "$DJANGO_SHARDS_JSON" | jq -e '.Core.shards' > /dev/null 2>&1; then
+                    CORE_SHARDS=10
+                    CORE_POE_SHARDS=3
+                    TEMPORAL_SHARDS=3
+                    JSON_TARGETS_FULL_SHARDS=13
+                    if false && [ -n "$DJANGO_SHARDS_JSON" ] && echo "$DJANGO_SHARDS_JSON" | jq -e '.Core.shards' > /dev/null 2>&1; then
                       CORE_SHARDS=$(echo "$DJANGO_SHARDS_JSON" | jq -r '.Core.shards')
                       CORE_POE_SHARDS=$(echo "$DJANGO_SHARDS_JSON" | jq -r '.CorePOE.shards')
                       TEMPORAL_SHARDS=$(echo "$DJANGO_SHARDS_JSON" | jq -r '.Temporal.shards')
@@ -4272,7 +4280,7 @@ jobs:
                 echo "::endgroup::"
                 exit "$status"
             - name: Restore schema cache from master
-              if: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' }}
+              if: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
               timeout-minutes: 4
               continue-on-error: true
               uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -4287,11 +4295,12 @@ jobs:
                 restore-keys: |
                     ${{ needs.turbo-discover.outputs.schema_cache_key }}
                     ${{ needs.turbo-discover.outputs.schema_ancestor_keys }}
+                    posthog-schema-bench-${{ github.sha }}-
             - name: Prime test_posthog from cached schema
               # Treat cache problems as misses; the migrate step below rebuilds the DB
               # whenever this one reports restored=false.
               id: prime-schema
-              if: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' }}
+              if: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
               run: |
                 echo "restored=false" >> "$GITHUB_OUTPUT"
                 if [ ! -f schema.sql.gz ]; then
