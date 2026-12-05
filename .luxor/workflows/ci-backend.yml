@@ -1034,26 +1034,11 @@ jobs:
                 key: posthog-test-durations-${{ github.run_id }}
                 restore-keys: |
                     posthog-test-durations-
-            - name: Fall back to the last published durations
-              # .test_durations is not in the repo. The timing workflow refreshes the
-              # cache several times a day and publishes the same files as an artifact
-              # of its own runs. On a cache miss (retention lapsed, timing workflow
-              # down for two weeks) take the newest artifact; if that is gone too,
-              # pytest-split splits by count and turbo-discover sizes from file counts
-              # until the next timing run.
-              if: ${{ hashFiles('.test_durations') == '' }}
-              continue-on-error: true
-              env:
-                GH_TOKEN: ${{ github.token }}
+            - name: Use the Depot baseline's test durations
+              # Bench: shard from the timing run the Depot baseline used (PostHog run 47386280005, Dec 4 17:22 UTC).
               run: |
-                run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci-backend-update-test-timing.yml \
-                    --branch master --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-                if [ -z "$run_id" ]; then
-                    echo "::warning::No successful timing run to fall back to, sharding without durations"
-                    exit 0
-                fi
-                gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name test-durations --dir . \
-                    || echo "::warning::Timing artifact of run $run_id unavailable, sharding without durations"
+                rm -f .test_durations .test_durations.core .test_durations.temporal
+                tar xzf .luxor/bench/test-durations.tar.gz
             - name: Restore per-segment test durations from cache
               timeout-minutes: 2
               continue-on-error: true
@@ -1550,26 +1535,11 @@ jobs:
                 key: posthog-test-durations-${{ github.run_id }}
                 restore-keys: |
                     posthog-test-durations-
-            - name: Fall back to the last published durations
-              # .test_durations is not in the repo. The timing workflow refreshes the
-              # cache several times a day and publishes the same files as an artifact
-              # of its own runs. On a cache miss (retention lapsed, timing workflow
-              # down for two weeks) take the newest artifact; if that is gone too,
-              # pytest-split splits by count and turbo-discover sizes from file counts
-              # until the next timing run.
-              if: ${{ hashFiles('.test_durations') == '' }}
-              continue-on-error: true
-              env:
-                GH_TOKEN: ${{ github.token }}
+            - name: Use the Depot baseline's test durations
+              # Bench: shard from the timing run the Depot baseline used (PostHog run 47386280005, Dec 4 17:22 UTC).
               run: |
-                run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci-backend-update-test-timing.yml \
-                    --branch master --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-                if [ -z "$run_id" ]; then
-                    echo "::warning::No successful timing run to fall back to, sharding without durations"
-                    exit 0
-                fi
-                gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name test-durations --dir . \
-                    || echo "::warning::Timing artifact of run $run_id unavailable, sharding without durations"
+                rm -f .test_durations .test_durations.core .test_durations.temporal
+                tar xzf .luxor/bench/test-durations.tar.gz
             - name: Download the run's sharding plan snapshot
               # Same pinning as the Django job; falls back to the floating cache.
               id: pinned-plan
@@ -4297,6 +4267,7 @@ jobs:
                     ${{ needs.turbo-discover.outputs.schema_ancestor_keys }}
                     posthog-schema-bench-${{ github.sha }}-
                     posthog-schema-bench-14b4278439fdf681883c29eac894261514b1a222-
+                    posthog-schema-bench-636e2c822d4e263eee755ae6c1913f87bdede8e5-
             - name: Prime test_posthog from cached schema
               # Treat cache problems as misses; the migrate step below rebuilds the DB
               # whenever this one reports restored=false.
@@ -4344,26 +4315,11 @@ jobs:
                 key: posthog-test-durations-${{ github.run_id }}
                 restore-keys: |
                     posthog-test-durations-
-            - name: Fall back to the last published durations
-              # .test_durations is not in the repo. The timing workflow refreshes the
-              # cache several times a day and publishes the same files as an artifact
-              # of its own runs. On a cache miss (retention lapsed, timing workflow
-              # down for two weeks) take the newest artifact; if that is gone too,
-              # pytest-split splits by count and turbo-discover sizes from file counts
-              # until the next timing run.
-              if: ${{ hashFiles('.test_durations') == '' }}
-              continue-on-error: true
-              env:
-                GH_TOKEN: ${{ github.token }}
+            - name: Use the Depot baseline's test durations
+              # Bench: shard from the timing run the Depot baseline used (PostHog run 47386280005, Dec 4 17:22 UTC).
               run: |
-                run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci-backend-update-test-timing.yml \
-                    --branch master --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-                if [ -z "$run_id" ]; then
-                    echo "::warning::No successful timing run to fall back to, sharding without durations"
-                    exit 0
-                fi
-                gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name test-durations --dir . \
-                    || echo "::warning::Timing artifact of run $run_id unavailable, sharding without durations"
+                rm -f .test_durations .test_durations.core .test_durations.temporal
+                tar xzf .luxor/bench/test-durations.tar.gz
             - name: Restore per-segment test durations from cache
               timeout-minutes: 2
               continue-on-error: true
