@@ -4010,7 +4010,7 @@ jobs:
         name: Django tests – ${{ matrix.segment }}${{ matrix.compat && ' compat' || '' }}${{ matrix.json-targets && ' json-targets' || '' }} (persons-on-events ${{ (matrix.segment == 'Core' && !matrix.person-on-events && !matrix.compat) && 'on' || 'off' }}, events schema ${{ matrix.new-events-schema && 'json' || 'legacy' }}), Py ${{ matrix.python-version }}, ${{ matrix.clickhouse-server-image }} (${{matrix.group}}/${{ matrix.concurrency }})
         # Shards restore the master-primed schema cache (turbo-discover key + check-migrations
         # save), so they skip migrations once a master run has warmed Depot Cache.
-        runs-on: luxor-ubuntu-medium-4c-8g
+        runs-on: luxor-ubuntu-small-2c-4g
         strategy:
             fail-fast: false
             matrix:
@@ -4296,6 +4296,7 @@ jobs:
                     ${{ needs.turbo-discover.outputs.schema_cache_key }}
                     ${{ needs.turbo-discover.outputs.schema_ancestor_keys }}
                     posthog-schema-bench-${{ github.sha }}-
+                    posthog-schema-bench-14b4278439fdf681883c29eac894261514b1a222-
             - name: Prime test_posthog from cached schema
               # Treat cache problems as misses; the migrate step below rebuilds the DB
               # whenever this one reports restored=false.
